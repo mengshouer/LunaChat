@@ -2,7 +2,11 @@ import { describe, it, expect } from "vitest";
 import type { Message } from "./db";
 import type { Attachment } from "./attachments";
 import { textBlocks, blocksToText } from "./content-blocks";
-import { buildHistory, normalizeHistoryPath } from "./chat-history";
+import {
+  buildHistory,
+  getActiveCompactionSlice,
+  normalizeHistoryPath,
+} from "./chat-history";
 
 function msg(partial: Partial<Omit<Message, "content">> & { id: string; content?: string }): Message {
   const { content: rawContent, ...rest } = partial;
@@ -250,5 +254,101 @@ describe("buildHistory replay normalization", () => {
       msg({ id: "e1", role: "assistant", name: "error", content: "boom" }),
     ]);
     expect(built.map((m) => m.content)).toEqual(["hi"]);
+  });
+
+  it.each(["missing", "other-branch", "u3", "c1", "c0", ""])(
+    "falls back to raw history when the latest checkpoint references %j",
+    (firstKeptMessageId) => {
+      const path = [
+        msg({ id: "u1", content: "old question" }),
+        msg({ id: "a1", role: "assistant", content: "old answer" }),
+        msg({
+          id: "c0",
+          role: "assistant",
+          compaction: {
+            summary: "Earlier summary",
+            firstKeptMessageId: null,
+            tokensBefore: 100,
+            source: "manual",
+          },
+        }),
+        msg({ id: "u2", content: "retained question" }),
+        msg({ id: "a2", role: "assistant", content: "retained answer" }),
+        msg({
+          id: "c1",
+          role: "assistant",
+          compaction: {
+            summary: "Invalid summary",
+            firstKeptMessageId,
+            tokensBefore: 200,
+            source: "manual",
+          },
+        }),
+        msg({ id: "u3", content: "new question" }),
+      ];
+      const original = structuredClone(path);
+
+      expect(getActiveCompactionSlice(path).latestCompaction).toBeNull();
+      expect(buildHistory(path).map((item) => item.content)).toEqual([
+        "old question",
+        "old answer",
+        "retained question",
+        "retained answer",
+        "new question",
+      ]);
+      expect(path).toEqual(original);
+    },
+  );
+
+  it("retains all raw history when the latest checkpoint has an empty summary", () => {
+    const path = [
+      msg({ id: "u1", content: "original question" }),
+      msg({ id: "a1", role: "assistant", content: "original answer" }),
+      msg({
+        id: "c1",
+        role: "assistant",
+        compaction: {
+          summary: "  ",
+          firstKeptMessageId: null,
+          tokensBefore: 200,
+          source: "manual",
+        },
+      }),
+    ];
+
+    expect(buildHistory(path).map((item) => item.content)).toEqual([
+      "original question",
+      "original answer",
+    ]);
+  });
+
+  it("merges the latest compaction summary into the first kept/subsequent user message", () => {
+    const built = buildHistory([
+      msg({ id: "u1", role: "user", content: "old 1" }),
+      msg({ id: "a1", role: "assistant", content: "old 2" }),
+      msg({ id: "u2", role: "user", content: "kept question" }),
+      msg({ id: "a2", role: "assistant", content: "kept answer" }),
+      msg({
+        id: "c1",
+        role: "assistant",
+        content: "",
+        compaction: {
+          summary: "Compacted summary text",
+          firstKeptMessageId: "u2",
+          tokensBefore: 12000,
+          source: "auto",
+        },
+      }),
+      msg({ id: "u3", role: "user", content: "new question" }),
+    ]);
+
+    expect(built).toHaveLength(3);
+    expect(built.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(built[0].content).toContain("<summary>\nCompacted summary text\n</summary>");
+    expect(built[0].content).toContain("kept question");
+    expect(built.slice(1).map((m) => m.content)).toEqual([
+      "kept answer",
+      "new question",
+    ]);
   });
 });

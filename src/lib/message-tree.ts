@@ -49,13 +49,29 @@ export function getActivePath(
 }
 
 /**
- * Sibling branches of a message: same parent and same role, ordered by
- * creation time. Includes the message itself.
+ * Sibling branches share a logical parent and role. Checkpoints are transparent
+ * when resolving that parent, so inserting one preserves edited alternatives.
  */
 export function getSiblings(all: Message[], message: Message): Message[] {
-  const parentId = message.parentId ?? null;
+  const byId = new Map(all.map((item) => [item.id, item]));
+  const logicalParent = (item: Message): string | null => {
+    let parentId = item.parentId ?? null;
+    const visited = new Set<string>();
+    while (parentId && byId.get(parentId)?.compaction) {
+      if (visited.has(parentId)) break;
+      visited.add(parentId);
+      parentId = byId.get(parentId)?.parentId ?? null;
+    }
+    return parentId;
+  };
+  const parentId = logicalParent(message);
   return all
-    .filter((m) => (m.parentId ?? null) === parentId && m.role === message.role)
+    .filter(
+      (item) =>
+        !item.compaction &&
+        item.role === message.role &&
+        logicalParent(item) === parentId,
+    )
     .sort(compareByCreation);
 }
 

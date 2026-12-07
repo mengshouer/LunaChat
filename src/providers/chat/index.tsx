@@ -38,6 +38,8 @@ interface ChatContextValue {
   builtinSearchActive: boolean;
   toggleSearchEnabled: () => Promise<void>;
   sendMessage: (input: SendMessageInput) => Promise<void>;
+  editCompactionSummary: (messageId: string, summary: string) => Promise<void>;
+  removeCompaction: (messageId: string) => Promise<void>;
   stopStreaming: () => Promise<void>;
   deleteThread: (threadId: string) => Promise<void>;
   abortAllTurns: () => Promise<void>;
@@ -196,6 +198,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         builtinSearchActive,
         toggleSearchEnabled: turn.toggleSearchEnabled,
         sendMessage: turn.sendMessage,
+        editCompactionSummary: turn.editCompactionSummary,
+        removeCompaction: turn.removeCompaction,
         stopStreaming: turn.stopStreaming,
         deleteThread: turn.deleteThread,
         abortAllTurns: turn.abortAllTurns,

@@ -3,6 +3,69 @@ import type { ChatMessage, ToolCall } from "./llm/types";
 import type { Attachment } from "./attachments";
 import { blocksToText, textBlocks } from "./content-blocks";
 
+export const COMPACTION_SUMMARY_PREFIX =
+  "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+export const COMPACTION_SUMMARY_SUFFIX = "\n</summary>";
+
+/**
+ * Returns the active message slice after applying the latest compaction checkpoint on the path:
+ * - latestCompaction: the newest message with `compaction` metadata (if any)
+ * - activeMessages: kept messages from `firstKeptMessageId` before `latestCompaction` (with stale
+ *   pre-compaction usage stripped) + messages after `latestCompaction`
+ * Invalid checkpoints fall back to the full raw path to preserve context.
+ */
+export function getActiveCompactionSlice(path: DBMessage[]): {
+  latestCompaction: DBMessage | null;
+  activeMessages: DBMessage[];
+} {
+  let compactionIdx = -1;
+  for (let i = path.length - 1; i >= 0; i--) {
+    if (path[i].compaction) {
+      compactionIdx = i;
+      break;
+    }
+  }
+
+  if (compactionIdx < 0) {
+    return {
+      latestCompaction: null,
+      activeMessages: path,
+    };
+  }
+
+  const latestCompaction = path[compactionIdx];
+  const firstKeptId = latestCompaction.compaction?.firstKeptMessageId;
+  const keptIdx =
+    firstKeptId == null
+      ? -1
+      : path.findIndex((message) => message.id === firstKeptId);
+  if (
+    !latestCompaction.compaction?.summary.trim() ||
+    (firstKeptId != null &&
+      (keptIdx < 0 || keptIdx >= compactionIdx || path[keptIdx].compaction))
+  ) {
+    return { latestCompaction: null, activeMessages: path };
+  }
+
+  const activeMessages: DBMessage[] = [];
+  if (keptIdx >= 0) {
+    for (let i = keptIdx; i < compactionIdx; i++) {
+      const msg = path[i];
+      if (!msg.compaction) {
+        activeMessages.push(msg.usage ? { ...msg, usage: undefined } : msg);
+      }
+    }
+  }
+
+  for (let i = compactionIdx + 1; i < path.length; i++) {
+    if (!path[i].compaction) {
+      activeMessages.push(path[i]);
+    }
+  }
+
+  return { latestCompaction, activeMessages };
+}
+
 // Normalizes a persisted active-branch path into a valid LLM replay sequence:
 //   1. Drops error messages (persisted assistant messages with name==="error")
 //      so error text is never fed back to the model.
@@ -19,6 +82,7 @@ import { blocksToText, textBlocks } from "./content-blocks";
 // tool messages (no carrier) keep their original position.
 export function normalizeHistoryPath(path: DBMessage[]): DBMessage[] {
   const filtered = path.filter((m) => {
+    if (m.compaction) return false;
     if (m.role !== "assistant") return true;
     // Drop persisted error bubbles.
     if (m.name === "error") return false;
@@ -93,10 +157,12 @@ export function buildLLMContent(
 }
 
 // Builds LLM conversation history from the active branch path.
+// - Applies the latest compaction checkpoint if present.
 // - Images and PDFs go into ChatMessage.attachments for multimodal provider blocks.
 // - Text/other files are inlined into content via buildLLMContent.
 export function buildHistory(path: DBMessage[]): ChatMessage[] {
-  return normalizeHistoryPath(path).map((m) => {
+  const { latestCompaction, activeMessages } = getActiveCompactionSlice(path);
+  const mapped = normalizeHistoryPath(activeMessages).map((m) => {
     const multimodalAttachments = (m.attachments ?? []).filter(
       (a) =>
         a.mimeType.startsWith("image/") || a.mimeType === "application/pdf",
@@ -123,4 +189,24 @@ export function buildHistory(path: DBMessage[]): ChatMessage[] {
         : {}),
     };
   });
+
+  if (!latestCompaction?.compaction?.summary) {
+    return mapped;
+  }
+
+  const summaryBlock = `${COMPACTION_SUMMARY_PREFIX}${latestCompaction.compaction.summary}${COMPACTION_SUMMARY_SUFFIX}`;
+  if (mapped[0]?.role === "user") {
+    const first = mapped[0];
+    return [
+      {
+        ...first,
+        content: first.content
+          ? `${summaryBlock}\n\n${first.content}`
+          : summaryBlock,
+      },
+      ...mapped.slice(1),
+    ];
+  }
+
+  return [{ role: "user", content: summaryBlock }, ...mapped];
 }

@@ -86,6 +86,74 @@ describe("buildChatImportAggregates", () => {
     ).toThrow("missing thread");
   });
 
+  it.each(["missing", "s1", "u2", "c1", "c0", ""])(
+    "rejects a checkpoint with invalid retained-history reference %j even on an inactive branch",
+    (firstKeptMessageId) => {
+      expect(() =>
+        buildChatImportAggregates({
+          threads: [thread({ activeLeafId: "s1" })],
+          messages: [
+            message({ id: "u1", parentId: null }),
+            message({
+              id: "c0",
+              parentId: "u1",
+              role: "assistant",
+              compaction: {
+                summary: "Earlier summary",
+                firstKeptMessageId: null,
+                tokensBefore: 100,
+                source: "manual",
+              },
+            }),
+            message({ id: "a1", parentId: "c0", role: "assistant" }),
+            message({ id: "s1", parentId: "u1" }),
+            message({
+              id: "c1",
+              parentId: "a1",
+              role: "assistant",
+              compaction: {
+                summary: "Summary",
+                firstKeptMessageId,
+                tokensBefore: 200,
+                source: "manual",
+              },
+            }),
+            message({ id: "u2", parentId: "c1" }),
+          ],
+        }),
+      ).toThrow("invalid retained-history reference");
+    },
+  );
+
+  it.each(["u1", null, undefined])(
+    "accepts checkpoint retained-history reference %j",
+    (firstKeptMessageId) => {
+      const checkpoint = message({
+        id: "c1",
+        parentId: "a1",
+        role: "assistant",
+        compaction: {
+          summary: "Summary",
+          firstKeptMessageId,
+          tokensBefore: 200,
+          source: "manual",
+        },
+      });
+      const [aggregate] = buildChatImportAggregates({
+        threads: [thread({ activeLeafId: "c1" })],
+        messages: [
+          checkpoint,
+          message({ id: "u1", parentId: null, createdAt: 100 }),
+          message({ id: "a1", parentId: "u1", role: "assistant" }),
+        ],
+      });
+
+      expect(aggregate.messages.find((item) => item.id === "c1")).toEqual(
+        checkpoint,
+      );
+    },
+  );
+
   it("rejects malformed nested message data", () => {
     expect(() =>
       buildChatImportAggregates({

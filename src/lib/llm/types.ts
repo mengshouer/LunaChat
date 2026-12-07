@@ -5,6 +5,38 @@ export interface ToolCall {
   args: Record<string, unknown>;
 }
 
+/** Token usage reported by the provider for a single completion. */
+export interface TokenUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+}
+
+export function createTokenUsage(
+  rawInput?: unknown,
+  rawOutput?: unknown,
+  rawTotal?: unknown,
+): TokenUsage | undefined {
+  const inputTokens =
+    typeof rawInput === "number" && Number.isFinite(rawInput) && rawInput >= 0
+      ? rawInput
+      : undefined;
+  const outputTokens =
+    typeof rawOutput === "number" &&
+    Number.isFinite(rawOutput) &&
+    rawOutput >= 0
+      ? rawOutput
+      : undefined;
+  const totalTokens =
+    typeof rawTotal === "number" && Number.isFinite(rawTotal) && rawTotal >= 0
+      ? rawTotal
+      : inputTokens !== undefined || outputTokens !== undefined
+        ? (inputTokens ?? 0) + (outputTokens ?? 0)
+        : undefined;
+  if (totalTokens === undefined || totalTokens <= 0) return undefined;
+  return { inputTokens, outputTokens, totalTokens };
+}
+
 /** Minimal chat message shape used inside the react loop and providers. */
 export interface ChatMessage {
   role: "user" | "assistant" | "tool";
@@ -18,10 +50,18 @@ export interface ChatMessage {
   // thinking phase lasted (ms), measured per loop iteration.
   reasoningContent?: string;
   thinkingDuration?: number;
+  usage?: TokenUsage;
 }
 
 /** Reasoning effort level for models that support extended thinking. */
-export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ReasoningEffort =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
 
 /** Logical provider identifier used for dispatching to concrete LLM clients. */
 export type ProviderType = "openai" | "anthropic" | "openai-responses";
@@ -55,7 +95,11 @@ export type ContentBlock =
   | { type: "code_input"; code: string }
   | { type: "code_output"; text: string }
   | { type: "search_indicator"; query: string; status: "searching" | "done" }
-  | { type: "file_search_indicator"; query: string; status: "searching" | "done" };
+  | {
+      type: "file_search_indicator";
+      query: string;
+      status: "searching" | "done";
+    };
 
 /** Events emitted by built-in tools during streaming. */
 export type BuiltinToolEvent =
@@ -106,13 +150,25 @@ export interface ToolDefinition {
   };
 }
 
+/** Successful provider termination, including a completed tool-call handoff. */
+export interface StreamCompletion {
+  complete: boolean;
+  stopReason: string;
+}
+
 /** Streaming callbacks used by provider implementations to report progress. */
 export interface StreamCallbacks {
   onToken: (token: string) => void;
   onThinkingToken: (token: string) => void;
   onToolCall: (toolCalls: ToolCall[]) => void;
   onBuiltinToolEvent?: (event: BuiltinToolEvent) => void;
-  onDone: (fullContent: string, toolCalls: ToolCall[], reasoningContent?: string) => void;
+  onDone: (
+    fullContent: string,
+    toolCalls: ToolCall[],
+    reasoningContent?: string,
+    usage?: TokenUsage,
+    completion?: StreamCompletion,
+  ) => void;
 }
 
 /**

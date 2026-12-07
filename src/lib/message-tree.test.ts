@@ -76,6 +76,49 @@ describe("getSiblings", () => {
     expect(getSiblings(all, u2).map((m) => m.id)).toEqual(["u2", "u2b"]);
   });
 
+  it("finds edited alternatives through consecutive checkpoint parents in both directions", () => {
+    const checkpoint = (id: string, parentId: string) =>
+      msg({
+        id,
+        parentId,
+        role: "assistant",
+        compaction: {
+          summary: "Summary",
+          tokensBefore: 100,
+          source: "overflow",
+        },
+      });
+    const original = msg({ id: "u2", parentId: "a1", createdAt: 3 });
+    const edited = msg({ id: "u2b", parentId: "c2", createdAt: 5 });
+    const all = [
+      msg({ id: "u1" }),
+      msg({ id: "a1", role: "assistant", parentId: "u1" }),
+      original,
+      msg({ id: "a2", role: "assistant", parentId: "u2" }),
+      checkpoint("c1", "a1"),
+      checkpoint("c2", "c1"),
+      edited,
+      msg({ id: "a2b", role: "assistant", parentId: "u2b" }),
+      msg({ id: "u3", parentId: "a2" }),
+    ];
+    expect(getSiblings(all, original).map((item) => item.id)).toEqual([
+      "u2",
+      "u2b",
+    ]);
+    expect(getSiblings(all, edited).map((item) => item.id)).toEqual([
+      "u2",
+      "u2b",
+    ]);
+    expect(
+      getActivePath(all, findLatestLeaf(all, edited.id)).map((item) => item.id),
+    ).toEqual(["u1", "a1", "c1", "c2", "u2b", "a2b"]);
+    expect(
+      getActivePath(all, findLatestLeaf(all, original.id)).map(
+        (item) => item.id,
+      ),
+    ).toEqual(["u1", "a1", "u2", "a2", "u3"]);
+  });
+
   it("treats null and undefined parentId as the same root", () => {
     const r1 = msg({ id: "r1", createdAt: 1, parentId: null });
     const all = [r1, msg({ id: "r2", createdAt: 2 })];

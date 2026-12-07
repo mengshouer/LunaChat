@@ -111,6 +111,42 @@ describe("applyImport in backup mode", () => {
     expect((await db.threads.get("pre-existing"))?.configId).toBeUndefined();
   });
 
+  it("leaves configuration and chat data untouched when a checkpoint reference is invalid", async () => {
+    const localRecord = record(["local-1"]);
+    const localThread = thread("local-thread", "local-1");
+    const localMessage = message("local-message", localThread.id);
+    await db.appConfig.put(localRecord);
+    await db.threads.add(localThread);
+    await db.messages.add(localMessage);
+
+    await expect(
+      applyImport(
+        importFile("backup", ["file-1"], {
+          threads: [thread("imported-thread", "file-1")],
+          messages: [
+            { ...message("u1", "imported-thread"), parentId: null },
+            {
+              ...message("c1", "imported-thread"),
+              parentId: "u1",
+              role: "assistant",
+              compaction: {
+                summary: "Summary",
+                firstKeptMessageId: "missing",
+                tokensBefore: 200,
+                source: "manual",
+              },
+            },
+          ],
+        }),
+        record(["file-1"]),
+      ),
+    ).rejects.toThrow("invalid retained-history reference");
+
+    expect(await db.appConfig.get(APP_CONFIG_ID)).toEqual(localRecord);
+    expect(await db.threads.toArray()).toEqual([localThread]);
+    expect(await db.messages.toArray()).toEqual([localMessage]);
+  });
+
   it("clears a configId that was already dangling inside the backup", async () => {
     await db.appConfig.put(record(["file-1"]));
 

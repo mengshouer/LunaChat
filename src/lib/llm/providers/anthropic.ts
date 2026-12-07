@@ -1,11 +1,14 @@
-import type {
-  ChatMessage,
-  ProviderConfig,
-  ToolCall,
-  ToolDefinition,
-  StreamCallbacks,
-  AnthropicBuiltinTools,
+import {
+  createTokenUsage,
+  type ChatMessage,
+  type ProviderConfig,
+  type ToolCall,
+  type ToolDefinition,
+  type StreamCallbacks,
+  type AnthropicBuiltinTools,
 } from "../types";
+import { ProviderError, providerErrorFromResponse } from "../errors";
+import { parseToolCallArguments } from "../tool-calls";
 import { fetchWithMode } from "../http";
 import { resolveLLMEndpoint } from "../endpoints";
 import { createLLMHeaders } from "../headers";
@@ -71,7 +74,8 @@ function toAnthropicMessages(messages: ChatMessage[]): AnthropicMessage[] {
         textContent = textContent
           .replace(
             /<file name="([^"]+)" type="application\/pdf">[\s\S]*?<\/file>/g,
-            (_, name) => (pdfNames.has(name) ? "" : `<file name="${name}">...</file>`),
+            (_, name) =>
+              pdfNames.has(name) ? "" : `<file name="${name}">...</file>`,
           )
           .trim();
       }
@@ -81,7 +85,10 @@ function toAnthropicMessages(messages: ChatMessage[]): AnthropicMessage[] {
       ];
       result.push({
         role: "user",
-        content: blocks.length === 1 && blocks[0].type === "text" ? msg.content : blocks,
+        content:
+          blocks.length === 1 && blocks[0].type === "text"
+            ? msg.content
+            : blocks,
       });
       i++;
     } else if (msg.role === "assistant") {
@@ -173,10 +180,7 @@ async function streamAnthropicFromResponse(
 
   if (!response.ok || contentType.includes("text/html")) {
     const errorText = await response.text();
-    const message = errorText && errorText.trim().length > 0
-      ? errorText
-      : `Anthropic API error ${response.status}`;
-    throw new Error(message);
+    throw providerErrorFromResponse("Anthropic", response.status, errorText);
   }
 
   const reader = response.body!.getReader();
@@ -186,11 +190,35 @@ async function streamAnthropicFromResponse(
   let reasoningContent = "";
   const toolCallsMap = new Map<
     number,
-    { id: string; name: string; args: string }
+    { id: string; name: string; args: string; initialArgs: string }
   >();
   let currentBlockIndex = -1;
   // Track block types: "thinking" | "text" | "tool_use"
   const blockTypes = new Map<number, string>();
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
+  let stopReason: string | undefined;
+  let messageStopped = false;
+  const updateUsage = (u: Record<string, unknown> | undefined) => {
+    if (!u || typeof u !== "object") return;
+    if (
+      typeof u.input_tokens === "number" ||
+      typeof u.cache_creation_input_tokens === "number" ||
+      typeof u.cache_read_input_tokens === "number"
+    ) {
+      inputTokens =
+        (typeof u.input_tokens === "number" ? u.input_tokens : 0) +
+        (typeof u.cache_creation_input_tokens === "number"
+          ? u.cache_creation_input_tokens
+          : 0) +
+        (typeof u.cache_read_input_tokens === "number"
+          ? u.cache_read_input_tokens
+          : 0);
+    }
+    if (typeof u.output_tokens === "number") {
+      outputTokens = u.output_tokens;
+    }
+  };
 
   const processLine = (line: string) => {
     const trimmed = line.trim();
@@ -199,100 +227,121 @@ async function streamAnthropicFromResponse(
     const data = trimmed.slice(6);
     if (data === "[DONE]") return;
 
+    let event;
     try {
-      const event = JSON.parse(data);
-
-      switch (event.type) {
-        case "content_block_start": {
-          currentBlockIndex = event.index;
-          const blockType = event.content_block?.type;
-          if (blockType) {
-            blockTypes.set(currentBlockIndex, blockType);
-          }
-          if (blockType === "tool_use") {
-            toolCallsMap.set(currentBlockIndex, {
-              id: event.content_block.id || "",
-              name: event.content_block.name || "",
-              args: "",
-            });
-            // Early indication: name/id are complete at block start; args
-            // stream in later. Empty args keep the UI rendering safe, and the
-            // final onToolCall/onDone below still carries the parsed args.
-            callbacks.onToolCall(
-              Array.from(toolCallsMap.values()).map((tc) => ({
-                id: tc.id,
-                name: tc.name,
-                args: {},
-              })),
-            );
-          }
-          // Server-side built-in tools (web_search, code_execution)
-          if (blockType === "server_tool_use") {
-            const toolName = event.content_block.name || "";
-            if (toolName === "web_search") {
-              callbacks.onBuiltinToolEvent?.({
-                type: "web_search_start",
-                query: "",
-              });
-            } else if (toolName === "code_execution") {
-              callbacks.onBuiltinToolEvent?.({
-                type: "code_interpreter_start",
-                code: "",
-              });
-            }
-          }
-          break;
-        }
-
-        case "content_block_delta": {
-          const delta = event.delta;
-          if (delta?.type === "thinking_delta" && delta.thinking) {
-            reasoningContent += delta.thinking;
-            callbacks.onThinkingToken(delta.thinking);
-          } else if (delta?.type === "text_delta" && delta.text) {
-            fullContent += delta.text;
-            callbacks.onToken(delta.text);
-          } else if (delta?.type === "input_json_delta" && delta.partial_json) {
-            const existing = toolCallsMap.get(currentBlockIndex);
-            if (existing) {
-              existing.args += delta.partial_json;
-            }
-          }
-          break;
-        }
-
-        case "content_block_stop": {
-          const stoppedBlockType = blockTypes.get(event.index);
-          if (stoppedBlockType === "server_tool_use") {
-            // Emit done event for the server tool
-            // The content_block at stop may have result data
-            const toolName = event.content_block?.name || "";
-            if (toolName === "web_search" || !toolName) {
-              callbacks.onBuiltinToolEvent?.({
-                type: "web_search_done",
-                query: "",
-              });
-            } else if (toolName === "code_execution") {
-              callbacks.onBuiltinToolEvent?.({
-                type: "code_interpreter_done",
-                output: "",
-              });
-            }
-          }
-          break;
-        }
-
-        case "message_delta": {
-          // Message complete
-          break;
-        }
-
-        case "message_stop": {
-          break;
-        }
-      }
+      event = JSON.parse(data);
     } catch {
-      // skip malformed JSON
+      return;
+    }
+
+    switch (event.type) {
+      case "error": {
+        throw providerErrorFromResponse(
+          "Anthropic",
+          200,
+          JSON.stringify(event.error ?? event),
+        );
+      }
+      case "message_start": {
+        updateUsage(event.message?.usage);
+        break;
+      }
+      case "content_block_start": {
+        currentBlockIndex = event.index;
+        const blockType = event.content_block?.type;
+        if (blockType) {
+          blockTypes.set(currentBlockIndex, blockType);
+        }
+        if (blockType === "tool_use") {
+          toolCallsMap.set(currentBlockIndex, {
+            id: event.content_block.id || "",
+            name: event.content_block.name || "",
+            args: "",
+            initialArgs: JSON.stringify(
+              event.content_block.input === undefined
+                ? {}
+                : event.content_block.input,
+            ),
+          });
+          // Early indication: name/id are complete at block start; args
+          // stream in later. Empty args keep the UI rendering safe, and the
+          // final onToolCall/onDone below still carries the parsed args.
+          callbacks.onToolCall(
+            Array.from(toolCallsMap.values()).map((tc) => ({
+              id: tc.id,
+              name: tc.name,
+              args: {},
+            })),
+          );
+        }
+        // Server-side built-in tools (web_search, code_execution)
+        if (blockType === "server_tool_use") {
+          const toolName = event.content_block.name || "";
+          if (toolName === "web_search") {
+            callbacks.onBuiltinToolEvent?.({
+              type: "web_search_start",
+              query: "",
+            });
+          } else if (toolName === "code_execution") {
+            callbacks.onBuiltinToolEvent?.({
+              type: "code_interpreter_start",
+              code: "",
+            });
+          }
+        }
+        break;
+      }
+
+      case "content_block_delta": {
+        const delta = event.delta;
+        if (delta?.type === "thinking_delta" && delta.thinking) {
+          reasoningContent += delta.thinking;
+          callbacks.onThinkingToken(delta.thinking);
+        } else if (delta?.type === "text_delta" && delta.text) {
+          fullContent += delta.text;
+          callbacks.onToken(delta.text);
+        } else if (delta?.type === "input_json_delta" && delta.partial_json) {
+          const existing = toolCallsMap.get(currentBlockIndex);
+          if (existing) {
+            existing.args += delta.partial_json;
+          }
+        }
+        break;
+      }
+
+      case "content_block_stop": {
+        const stoppedBlockType = blockTypes.get(event.index);
+        if (stoppedBlockType === "server_tool_use") {
+          // Emit done event for the server tool
+          // The content_block at stop may have result data
+          const toolName = event.content_block?.name || "";
+          if (toolName === "web_search" || !toolName) {
+            callbacks.onBuiltinToolEvent?.({
+              type: "web_search_done",
+              query: "",
+            });
+          } else if (toolName === "code_execution") {
+            callbacks.onBuiltinToolEvent?.({
+              type: "code_interpreter_done",
+              output: "",
+            });
+          }
+        }
+        break;
+      }
+
+      case "message_delta": {
+        updateUsage(event.usage);
+        if (typeof event.delta?.stop_reason === "string") {
+          stopReason = event.delta.stop_reason;
+        }
+        break;
+      }
+
+      case "message_stop": {
+        messageStopped = true;
+        break;
+      }
     }
   };
 
@@ -315,21 +364,38 @@ async function streamAnthropicFromResponse(
     processLine(buffer);
   }
 
-  const toolCalls: ToolCall[] = Array.from(toolCallsMap.values()).map((tc) => {
-    let args: Record<string, unknown> = {};
-    try {
-      args = JSON.parse(tc.args);
-    } catch {
-      // pass
-    }
-    return { id: tc.id, name: tc.name, args };
-  });
+  if (!messageStopped || !stopReason) {
+    throw new ProviderError(
+      "Anthropic stream ended without a completion event",
+    );
+  }
+
+  const toolCalls: ToolCall[] = Array.from(toolCallsMap.values()).map((tc) => ({
+    id: tc.id,
+    name: tc.name,
+    // Empty-input tools may finish with only the initial input object.
+    args: parseToolCallArguments(tc.args || tc.initialArgs),
+  }));
 
   if (toolCalls.length > 0) {
     callbacks.onToolCall(toolCalls);
   }
 
-  callbacks.onDone(fullContent, toolCalls, reasoningContent || undefined);
+  const usage = createTokenUsage(inputTokens, outputTokens);
+
+  callbacks.onDone(
+    fullContent,
+    toolCalls,
+    reasoningContent || undefined,
+    usage,
+    {
+      complete:
+        stopReason === "end_turn" ||
+        stopReason === "stop_sequence" ||
+        (stopReason === "tool_use" && toolCalls.length > 0),
+      stopReason,
+    },
+  );
 }
 
 export async function streamAnthropic(

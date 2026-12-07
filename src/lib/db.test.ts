@@ -2,11 +2,14 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { textBlocks } from "./content-blocks";
 import {
   addMessage,
+  addCompactionMessage,
   createThreadWithFirstMessage,
   db,
+  deleteCompactionMessage,
   deleteLastAssistantMessages,
   deleteThread,
   getMessages,
+  updateCompactionSummary,
   type Message,
   type Thread,
 } from "./db";
@@ -66,9 +69,9 @@ describe("addMessage", () => {
   });
 
   it("rolls the message back when the thread is gone", async () => {
-    await expect(addMessage(message("m1", "missing"), "profile-1")).rejects.toThrow(
-      "Thread no longer exists",
-    );
+    await expect(
+      addMessage(message("m1", "missing"), "profile-1"),
+    ).rejects.toThrow("Thread no longer exists");
 
     expect(await db.messages.get("m1")).toBeUndefined();
   });
@@ -125,7 +128,11 @@ describe("deleteLastAssistantMessages", () => {
       message("u1", "t1", { createdAt: 1, parentId: null }),
       message("a1", "t1", { role: "assistant", createdAt: 2, parentId: "u1" }),
       message("tool1", "t1", { role: "tool", createdAt: 3, parentId: "a1" }),
-      message("a2", "t1", { role: "assistant", createdAt: 4, parentId: "tool1" }),
+      message("a2", "t1", {
+        role: "assistant",
+        createdAt: 4,
+        parentId: "tool1",
+      }),
     ]);
 
     await deleteLastAssistantMessages("t1");
@@ -171,6 +178,150 @@ describe("deleteLastAssistantMessages", () => {
 
     expect((await getMessages("t1")).map((item) => item.id)).toEqual(["u1"]);
     expect((await db.threads.get("t1"))?.activeLeafId).toBe("u1");
+  });
+
+  it("never deletes a compaction checkpoint node", async () => {
+    await db.threads.add(thread("t1", { activeLeafId: "c1" }));
+    await db.messages.bulkAdd([
+      message("u1", "t1", { createdAt: 1, parentId: null }),
+      message("a1", "t1", { role: "assistant", createdAt: 2, parentId: "u1" }),
+      message("c1", "t1", {
+        role: "assistant",
+        content: [],
+        createdAt: 3,
+        parentId: "a1",
+        compaction: {
+          summary: "summary",
+          firstKeptMessageId: null,
+          tokensBefore: 100,
+          source: "manual",
+        },
+      }),
+    ]);
+
+    await deleteLastAssistantMessages("t1");
+
+    expect((await getMessages("t1")).map((item) => item.id)).toEqual([
+      "u1",
+      "a1",
+      "c1",
+    ]);
+  });
+});
+
+describe("compaction message operations", () => {
+  const checkpoint = (id: string, parentId: string) =>
+    message(id, "t1", {
+      role: "assistant",
+      content: [],
+      parentId,
+      compaction: {
+        summary: "Summary",
+        firstKeptMessageId: null,
+        tokensBefore: 500,
+        source: "overflow",
+      },
+    });
+
+  it("inserts a checkpoint and reparents the pending user atomically", async () => {
+    await db.threads.add(thread("t1", { activeLeafId: "u2" }));
+    await db.messages.bulkAdd([
+      message("a1", "t1", { role: "assistant" }),
+      message("u2", "t1", { parentId: "a1" }),
+    ]);
+    const updatedUser = await addCompactionMessage(
+      checkpoint("c1", "a1"),
+      "u2",
+    );
+    expect(updatedUser?.parentId).toBe("c1");
+    expect((await db.messages.get("u2"))?.parentId).toBe("c1");
+    expect((await db.messages.get("c1"))?.parentId).toBe("a1");
+    expect((await db.threads.get("t1"))?.activeLeafId).toBe("u2");
+  });
+
+  it("does not insert a checkpoint if the pending user's branch changed", async () => {
+    await db.threads.add(thread("t1", { activeLeafId: "u2" }));
+    await db.messages.bulkAdd([
+      message("a1", "t1", { role: "assistant" }),
+      message("u2", "t1", { parentId: "another-parent" }),
+    ]);
+    await expect(
+      addCompactionMessage(checkpoint("c1", "a1"), "u2"),
+    ).rejects.toThrow("Conversation changed");
+    expect(await db.messages.get("c1")).toBeUndefined();
+    expect((await db.messages.get("u2"))?.parentId).toBe("another-parent");
+    expect((await db.threads.get("t1"))?.activeLeafId).toBe("u2");
+  });
+
+  it("rolls back user reparenting when checkpoint insertion fails", async () => {
+    await db.threads.add(thread("t1", { activeLeafId: "u2" }));
+    await db.messages.bulkAdd([
+      message("a1", "t1", { role: "assistant" }),
+      message("u2", "t1", { parentId: "a1" }),
+      message("c1", "t1"),
+    ]);
+    await expect(
+      addCompactionMessage(checkpoint("c1", "a1"), "u2"),
+    ).rejects.toThrow();
+    expect((await db.messages.get("u2"))?.parentId).toBe("a1");
+    expect((await db.threads.get("t1"))?.activeLeafId).toBe("u2");
+  });
+
+  it("rejects a stale active branch when appending a standalone checkpoint", async () => {
+    await db.threads.add(thread("t1", { activeLeafId: "u2" }));
+    await db.messages.add(message("a1", "t1", { role: "assistant" }));
+    await expect(addCompactionMessage(checkpoint("c1", "a1"))).rejects.toThrow(
+      "Conversation changed",
+    );
+    expect(await db.messages.get("c1")).toBeUndefined();
+  });
+
+  it("updates compaction summary text in place", async () => {
+    await db.threads.add(thread("t1", { activeLeafId: "c1" }));
+    await db.messages.add(
+      message("c1", "t1", {
+        role: "assistant",
+        content: [],
+        compaction: {
+          summary: "old summary",
+          firstKeptMessageId: null,
+          tokensBefore: 500,
+          source: "manual",
+        },
+      }),
+    );
+
+    await updateCompactionSummary("c1", "t1", "new summary");
+
+    const updated = await db.messages.get("c1");
+    expect(updated?.compaction?.summary).toBe("new summary");
+  });
+
+  it("deletes a mid-path compaction node and bridges children back to its parent", async () => {
+    await db.threads.add(thread("t1", { activeLeafId: "u2" }));
+    await db.messages.bulkAdd([
+      message("u1", "t1", { createdAt: 1, parentId: null }),
+      message("a1", "t1", { role: "assistant", createdAt: 2, parentId: "u1" }),
+      message("c1", "t1", {
+        role: "assistant",
+        content: [],
+        createdAt: 3,
+        parentId: "a1",
+        compaction: {
+          summary: "summary",
+          firstKeptMessageId: null,
+          tokensBefore: 500,
+          source: "manual",
+        },
+      }),
+      message("u2", "t1", { createdAt: 4, parentId: "c1" }),
+    ]);
+
+    await deleteCompactionMessage("c1", "t1");
+
+    expect(await db.messages.get("c1")).toBeUndefined();
+    expect((await db.messages.get("u2"))?.parentId).toBe("a1");
+    expect((await db.threads.get("t1"))?.activeLeafId).toBe("u2");
   });
 });
 

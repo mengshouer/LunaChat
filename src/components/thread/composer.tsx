@@ -10,6 +10,7 @@ import {
   FileText,
   Globe,
   ArrowDown,
+  Minimize2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -30,6 +31,7 @@ import {
   getDraftRestoreKey,
   mergeRestoredInput,
 } from "@/lib/composer-draft";
+import { parseCompactCommand } from "@/lib/compaction";
 import { toast } from "sonner";
 
 interface ComposerDraft {
@@ -73,6 +75,7 @@ export function Composer({
   onRequireUnlock: () => void;
 }) {
   const {
+    messages,
     isStreaming,
     turnStatus,
     activeTurnCount,
@@ -182,11 +185,8 @@ export function Composer({
     [addFiles],
   );
 
-  const handleSubmit = useCallback(
-    async (e?: React.FormEvent) => {
-      e?.preventDefault();
-      const trimmed = input.trim();
-      if (!trimmed && pendingAttachments.length === 0) return;
+  const submitWithPayload = useCallback(
+    async (contentToSend: string) => {
       if (
         submittingRef.current.has(conversationKey) ||
         isStreaming ||
@@ -211,11 +211,20 @@ export function Composer({
         return;
       }
 
-      const attachmentsToSend = pendingAttachments;
+      const isCompact = parseCompactCommand(contentToSend).isCompact;
+      const originalInput = input;
+      const attachmentsToSend = isCompact ? [] : pendingAttachments;
       submittingRef.current.add(conversationKey);
-      updateDraft(conversationKey, () => ({ input: "", attachments: [] }));
+      updateDraft(conversationKey, (current) => ({
+        input: "",
+        attachments: isCompact ? current.attachments : [],
+      }));
       try {
-        await sendMessage({ content: trimmed, attachments: attachmentsToSend, reasoningEffort });
+        await sendMessage({
+          content: contentToSend,
+          attachments: attachmentsToSend,
+          reasoningEffort,
+        });
         attachmentsToSend.forEach((item) =>
           URL.revokeObjectURL(item.previewUrl),
         );
@@ -229,12 +238,16 @@ export function Composer({
           validConversationIdsRef.current,
         );
         updateDraft(restoreKey, (current) => ({
-          input: mergeRestoredInput(input, current.input),
-          attachments: [...attachmentsToSend, ...current.attachments],
+          input: mergeRestoredInput(originalInput, current.input),
+          attachments: isCompact
+            ? current.attachments
+            : [...attachmentsToSend, ...current.attachments],
         }));
-        toast.error(
-          err instanceof Error ? err.message : "Failed to send message",
-        );
+        const message =
+          err instanceof Error ? err.message : "Failed to send message";
+        if (message !== "Aborted") {
+          toast.error(message);
+        }
       } finally {
         submittingRef.current.delete(conversationKey);
       }
@@ -255,6 +268,29 @@ export function Composer({
       reasoningEffort,
     ],
   );
+
+  const handleSubmit = useCallback(
+    async (e?: React.FormEvent) => {
+      e?.preventDefault();
+      const trimmed = input.trim();
+      if (!trimmed && pendingAttachments.length === 0) return;
+      await submitWithPayload(trimmed);
+    },
+    [input, pendingAttachments.length, submitWithPayload],
+  );
+
+  const canCompact =
+    messages.length > 0 && !messages[messages.length - 1]?.compaction;
+
+  const handleCompactClick = useCallback(async () => {
+    const trimmed = input.trim();
+    const command = parseCompactCommand(trimmed).isCompact
+      ? trimmed
+      : trimmed
+        ? `/compact ${trimmed}`
+        : "/compact";
+    await submitWithPayload(command);
+  }, [input, submitWithPayload]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -400,6 +436,28 @@ export function Composer({
                 </TooltipContent>
               </Tooltip>
               )}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    disabled={!isConfigured || isStreaming || !canCompact}
+                    aria-label="Compact context"
+                    onClick={() => void handleCompactClick()}
+                    className="shrink-0 size-8 text-muted-foreground hover:text-foreground"
+                  >
+                    <Minimize2 className="size-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  {canCompact
+                    ? input.trim()
+                      ? "Compact context with current input as instructions (/compact)"
+                      : "Compact conversation context (/compact)"
+                    : "Nothing to compact yet"}
+                </TooltipContent>
+              </Tooltip>
             </div>
             <div className="flex items-center gap-1.5">
               <ReasoningEffortSelector

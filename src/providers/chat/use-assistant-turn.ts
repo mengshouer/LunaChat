@@ -7,7 +7,9 @@ import {
   type Message as DBMessage,
   type Thread,
   addMessage,
+  addCompactionMessage,
   createThreadWithFirstMessage,
+  deleteCompactionMessage,
   deleteLastAssistantMessages,
   deleteThread as deleteThreadFromDb,
   forkThread,
@@ -15,13 +17,29 @@ import {
   getThread,
   setActiveLeaf,
   setThreadSearchEnabled,
+  updateCompactionSummary,
   updateMessageContent,
   updateThread,
 } from "@/lib/db";
 import { findLatestLeaf, getActivePath, getSiblings } from "@/lib/message-tree";
 import { buildHistory } from "@/lib/chat-history";
+import {
+  type CompactionPlan,
+  availableChatHistoryTokens,
+  estimateContextTokens,
+  estimateMessageTokens,
+  generateCompactionSummary,
+  parseCompactCommand,
+  prepareCompaction,
+  shouldAutoCompact,
+} from "@/lib/compaction";
+import { isContextOverflowError } from "@/lib/llm/errors";
 import { uploadAttachments } from "@/lib/attachment-storage";
-import type { Attachment, AttachmentEdit, PendingAttachment } from "@/lib/attachments";
+import type {
+  Attachment,
+  AttachmentEdit,
+  PendingAttachment,
+} from "@/lib/attachments";
 import { runReactLoop } from "@/lib/react-loop";
 import {
   createToolRegistry,
@@ -29,7 +47,12 @@ import {
   settingsToToolContext,
 } from "@/lib/tools/registry";
 import { buildSystemPrompt, DEFAULT_SYSTEM_PROMPT } from "@/lib/prompts";
-import { profileToSettings, type Settings } from "@/lib/settings-types";
+import {
+  DEFAULT_SETTINGS,
+  profileToSettings,
+  settingsToProviderConfig,
+  type Settings,
+} from "@/lib/settings-types";
 import {
   checkTurnAdmission,
   resolveSearchEnabled,
@@ -37,9 +60,15 @@ import {
   type TurnStatus,
 } from "@/lib/turn-policy";
 
+const MAX_OVERFLOW_COMPACTION_BATCHES = 16;
+
 export type SendMessageInput =
   | string
-  | { content: string; attachments?: PendingAttachment[]; reasoningEffort?: ReasoningEffort };
+  | {
+      content: string;
+      attachments?: PendingAttachment[];
+      reasoningEffort?: ReasoningEffort;
+    };
 
 interface TurnSession {
   turnId: string;
@@ -208,7 +237,79 @@ export function useAssistantTurn(deps: TurnDeps) {
       });
       return { profile, settings, searchEnabled: turnSearchEnabled };
     },
-    [activeProfileId, draftProfileId, draftThreadId, keysLocked, profiles, draftSearchOverridesRef],
+    [
+      activeProfileId,
+      draftProfileId,
+      draftThreadId,
+      keysLocked,
+      profiles,
+      draftSearchOverridesRef,
+    ],
+  );
+
+  const performCompaction = useCallback(
+    async (
+      session: TurnSession,
+      path: DBMessage[],
+      plan: CompactionPlan,
+      pendingUser?: DBMessage,
+    ): Promise<DBMessage> => {
+      session.status = "running";
+      session.builtinStatus = "Compacting context...";
+      invalidateSessions();
+
+      try {
+        const summary = await generateCompactionSummary(
+          settingsToProviderConfig(session.settings),
+          plan,
+          session.controller.signal,
+        );
+
+        if (
+          !isOwner(session) ||
+          sessionsRef.current.get(session.threadId)?.status === "deleting" ||
+          session.controller.signal.aborted
+        ) {
+          throw new Error("Aborted");
+        }
+
+        const compactionMessage: DBMessage = {
+          id: uuidv4(),
+          threadId: session.threadId,
+          role: "assistant",
+          content: [],
+          createdAt: Date.now(),
+          parentId: path.length > 0 ? path[path.length - 1].id : null,
+          compaction: {
+            summary,
+            firstKeptMessageId: plan.firstKeptMessageId,
+            tokensBefore: plan.tokensBefore,
+            ...(plan.customInstructions
+              ? { customInstructions: plan.customInstructions }
+              : {}),
+            source: plan.mode,
+          },
+        };
+        if (
+          plan.mode !== "manual" &&
+          estimateContextTokens([...path, compactionMessage]) >=
+            plan.tokensBefore
+        ) {
+          throw new Error("Compaction did not reduce the context size");
+        }
+        const updatedUser = await addCompactionMessage(
+          compactionMessage,
+          pendingUser?.id,
+        );
+        appendMessageLocal(compactionMessage);
+        if (updatedUser) appendMessageLocal(updatedUser);
+        return compactionMessage;
+      } finally {
+        session.builtinStatus = "";
+        invalidateSessions();
+      }
+    },
+    [appendMessageLocal, isOwner],
   );
 
   const runAssistantTurn = useCallback(
@@ -224,6 +325,11 @@ export function useAssistantTurn(deps: TurnDeps) {
       session.status = "running";
       invalidateSessions();
       let lastMessageId = startParentId;
+      let activeChatMessages = chatMessages;
+      let overflowRetried = false;
+      let persistedModelOutput = false;
+      let persistedToolResult = false;
+      let builtinToolActivity = false;
       let rafId: number | null = null;
 
       const isVisible = () =>
@@ -257,6 +363,58 @@ export function useAssistantTurn(deps: TurnDeps) {
         lastMessageId = message.id;
         appendMessageLocal(message);
       };
+      const recoverContextOverflow = async (
+        historyBudget: number | undefined,
+      ): Promise<ChatMessage[] | null> => {
+        const allMessages = await getMessages(session.threadId);
+        const thread = await getThread(session.threadId);
+        const activePath = getActivePath(allMessages, thread?.activeLeafId);
+        const targetIndex = activePath.findIndex(
+          (message) => message.id === startParentId,
+        );
+        if (targetIndex <= 0) return null;
+
+        let target = activePath[targetIndex];
+        if (target.role !== "user") return null;
+        let priorPath = activePath.slice(0, targetIndex);
+        const pendingTokens = estimateMessageTokens(target);
+        if (historyBudget !== undefined && pendingTokens >= historyBudget) {
+          throw new Error(
+            "The current message leaves no room for conversation history. Reduce the message or increase the context window.",
+          );
+        }
+
+        for (let batch = 0; batch < MAX_OVERFLOW_COMPACTION_BATCHES; batch++) {
+          const plan = prepareCompaction(priorPath, {
+            mode: "overflow",
+            contextWindow: session.settings.contextWindow,
+            keepRecentTokens: session.settings.keepRecentTokens,
+            compactionMaxOutputTokens:
+              session.settings.compactionMaxOutputTokens,
+            reservedTokens: pendingTokens,
+          });
+          if (!plan) break;
+
+          const checkpoint = await performCompaction(
+            session,
+            priorPath,
+            plan,
+            target,
+          );
+          priorPath = [...priorPath, checkpoint];
+          target = { ...target, parentId: checkpoint.id };
+          if (
+            historyBudget === undefined ||
+            estimateContextTokens(priorPath) + pendingTokens <= historyBudget
+          ) {
+            return buildHistory([...priorPath, target]);
+          }
+        }
+        throw new Error(
+          "Unable to compact enough history to fit the context window. Increase the context window or start a new conversation.",
+        );
+      };
+
       const appendErrorMessage = async (message: string) => {
         await persistMessage({
           id: uuidv4(),
@@ -279,8 +437,10 @@ export function useAssistantTurn(deps: TurnDeps) {
         // Search is available either via local net_search tool or via built-in web_search
         const builtinSearchEnabled =
           (session.settings.provider === "openai-responses" &&
-            !!(session.settings.responseBuiltinTools?.web_search ||
-              session.settings.responseBuiltinTools?.web_search_preview)) ||
+            !!(
+              session.settings.responseBuiltinTools?.web_search ||
+              session.settings.responseBuiltinTools?.web_search_preview
+            )) ||
           (session.settings.provider === "anthropic" &&
             !!session.settings.anthropicBuiltinTools?.web_search);
         const effectiveSearchEnabled =
@@ -289,117 +449,148 @@ export function useAssistantTurn(deps: TurnDeps) {
           session.settings.systemPrompt || DEFAULT_SYSTEM_PROMPT,
           effectiveSearchEnabled,
         );
-        await runReactLoop(
-          {
-            provider: session.settings.provider,
-            baseUrl: session.settings.baseUrl,
-            apiKey: session.settings.apiKey,
-            model: session.settings.model,
-            requestMode: session.settings.requestMode,
-            temperature: session.settings.temperature,
-            maxTokens: session.settings.maxTokens,
-            responseBuiltinTools: session.settings.responseBuiltinTools,
-            responseStore: session.settings.responseStore,
-            anthropicBuiltinTools: session.settings.anthropicBuiltinTools,
-            reasoningEffort: session.reasoningEffort,
-          },
-          chatMessages,
-          toolRegistry,
-          toolContext,
-          systemPrompt,
-          {
-            onToken: (token) => {
-              if (session.thinkingStartTime && !session.thinkingEndTime) {
-                session.thinkingEndTime = Date.now();
-              }
-              session.content += token;
-              scheduleUpdate();
-            },
-            onThinkingToken: (token) => {
-              if (!session.thinkingStartTime)
-                session.thinkingStartTime = Date.now();
-              session.thinking += token;
-              scheduleUpdate();
-            },
-            onToolCallStart: (toolCalls) => {
-              session.toolCalls = toolCalls;
-              scheduleUpdate();
-            },
-            onBuiltinToolEvent: (event) => {
-              switch (event.type) {
-                case "web_search_start":
-                  session.builtinStatus = "Searching the web...";
-                  break;
-                case "web_search_done":
-                  session.builtinStatus = "";
-                  break;
-                case "file_search_start":
-                  session.builtinStatus = "Searching files...";
-                  break;
-                case "file_search_done":
-                  session.builtinStatus = "";
-                  break;
-                case "image_generation_start":
-                  session.builtinStatus = "Generating image...";
-                  break;
-                case "image_generation_done":
-                  session.builtinStatus = "";
-                  break;
-                case "code_interpreter_start":
-                  session.builtinStatus = "Running code...";
-                  break;
-                case "code_interpreter_done":
-                  session.builtinStatus = "";
-                  break;
-              }
-              scheduleUpdate();
-            },
-            onAssistantMessage: async (assistantMessage) => {
-              if (session.controller.signal.aborted)
-                throw new Error("Aborted");
-              if (
-                !assistantMessage.content.trim() &&
-                !assistantMessage.toolCalls?.length &&
-                !assistantMessage.reasoningContent
-              ) {
-                resetStreamState();
-                return;
-              }
-              await persistMessage({
-                id: uuidv4(),
-                threadId: session.threadId,
-                role: "assistant",
-                content: textBlocks(assistantMessage.content),
-                toolCalls: assistantMessage.toolCalls,
-                createdAt: Date.now(),
-                parentId: lastMessageId,
-                ...(assistantMessage.reasoningContent
-                  ? {
-                      reasoningContent: assistantMessage.reasoningContent,
-                      thinkingDuration: assistantMessage.thinkingDuration,
-                    }
-                  : {}),
-              });
-              resetStreamState();
-            },
-            onToolResult: async (toolCallId, name, result) => {
-              if (session.controller.signal.aborted)
-                throw new Error("Aborted");
-              await persistMessage({
-                id: uuidv4(),
-                threadId: session.threadId,
-                role: "tool",
-                content: textBlocks(result),
-                toolCallId,
-                name,
-                createdAt: Date.now(),
-                parentId: lastMessageId,
-              });
-            },
-            onDone: () => {},
-          },
-          session.controller.signal,
+        const turnConfig = settingsToProviderConfig(
+          session.settings,
+          session.reasoningEffort,
         );
+        const executeAttempt = async () => {
+          await runReactLoop(
+            turnConfig,
+            activeChatMessages,
+            toolRegistry,
+            toolContext,
+            systemPrompt,
+            {
+              onToken: (token) => {
+                if (session.thinkingStartTime && !session.thinkingEndTime) {
+                  session.thinkingEndTime = Date.now();
+                }
+                session.content += token;
+                scheduleUpdate();
+              },
+              onThinkingToken: (token) => {
+                if (!session.thinkingStartTime)
+                  session.thinkingStartTime = Date.now();
+                session.thinking += token;
+                scheduleUpdate();
+              },
+              onToolCallStart: (toolCalls) => {
+                session.toolCalls = toolCalls;
+                scheduleUpdate();
+              },
+              onBuiltinToolEvent: (event) => {
+                builtinToolActivity = true;
+                switch (event.type) {
+                  case "web_search_start":
+                    session.builtinStatus = "Searching the web...";
+                    break;
+                  case "web_search_done":
+                    session.builtinStatus = "";
+                    break;
+                  case "file_search_start":
+                    session.builtinStatus = "Searching files...";
+                    break;
+                  case "file_search_done":
+                    session.builtinStatus = "";
+                    break;
+                  case "image_generation_start":
+                    session.builtinStatus = "Generating image...";
+                    break;
+                  case "image_generation_done":
+                    session.builtinStatus = "";
+                    break;
+                  case "code_interpreter_start":
+                    session.builtinStatus = "Running code...";
+                    break;
+                  case "code_interpreter_done":
+                    session.builtinStatus = "";
+                    break;
+                }
+                scheduleUpdate();
+              },
+              onAssistantMessage: async (assistantMessage) => {
+                if (session.controller.signal.aborted)
+                  throw new Error("Aborted");
+                if (
+                  !assistantMessage.content.trim() &&
+                  !assistantMessage.toolCalls?.length &&
+                  !assistantMessage.reasoningContent
+                ) {
+                  resetStreamState();
+                  return;
+                }
+                await persistMessage({
+                  id: uuidv4(),
+                  threadId: session.threadId,
+                  role: "assistant",
+                  content: textBlocks(assistantMessage.content),
+                  toolCalls: assistantMessage.toolCalls,
+                  createdAt: Date.now(),
+                  parentId: lastMessageId,
+                  ...(assistantMessage.reasoningContent
+                    ? {
+                        reasoningContent: assistantMessage.reasoningContent,
+                        thinkingDuration: assistantMessage.thinkingDuration,
+                      }
+                    : {}),
+                  ...(assistantMessage.usage
+                    ? { usage: assistantMessage.usage }
+                    : {}),
+                });
+                persistedModelOutput = true;
+                resetStreamState();
+              },
+              onToolResult: async (toolCallId, name, result) => {
+                if (session.controller.signal.aborted)
+                  throw new Error("Aborted");
+                await persistMessage({
+                  id: uuidv4(),
+                  threadId: session.threadId,
+                  role: "tool",
+                  content: textBlocks(result),
+                  toolCallId,
+                  name,
+                  createdAt: Date.now(),
+                  parentId: lastMessageId,
+                });
+                persistedToolResult = true;
+              },
+              onDone: () => {},
+            },
+            session.controller.signal,
+          );
+        };
+
+        while (true) {
+          try {
+            await executeAttempt();
+            break;
+          } catch (attemptError) {
+            const canRetryOverflow =
+              !overflowRetried &&
+              isContextOverflowError(attemptError) &&
+              !session.content &&
+              !session.thinking &&
+              !session.toolCalls.length &&
+              !persistedModelOutput &&
+              !persistedToolResult &&
+              !builtinToolActivity;
+            if (!canRetryOverflow) throw attemptError;
+
+            overflowRetried = true;
+            const retryHistory = await recoverContextOverflow(
+              availableChatHistoryTokens(
+                session.settings.contextWindow,
+                turnConfig,
+                systemPrompt,
+                toolRegistry.definitions,
+              ),
+            );
+            if (!retryHistory) throw attemptError;
+            activeChatMessages = retryHistory;
+            resetStreamState();
+          }
+        }
       } catch (caught) {
         const action = resolveTurnFailure({
           aborted: session.controller.signal.aborted,
@@ -445,7 +636,67 @@ export function useAssistantTurn(deps: TurnDeps) {
       currentThreadIdRef,
       finishSession,
       isOwner,
+      performCompaction,
       reloadThread,
+      setError,
+    ],
+  );
+
+  const compactConversation = useCallback(
+    async (customInstructions?: string) => {
+      if (!currentThreadId) {
+        throw new Error("Start a conversation before compacting");
+      }
+      const thread = await getThread(currentThreadId);
+      if (!thread) throw new Error("Thread no longer exists");
+      const existingMessages = await getMessages(thread.id);
+      const path = getActivePath(existingMessages, thread.activeLeafId);
+      const turnConfig = resolveTurnConfig(thread);
+      const plan = prepareCompaction(path, {
+        mode: "manual",
+        contextWindow: turnConfig.settings.contextWindow,
+        keepRecentTokens: turnConfig.settings.keepRecentTokens,
+        compactionMaxOutputTokens:
+          turnConfig.settings.compactionMaxOutputTokens,
+        customInstructions,
+      });
+      if (!plan) {
+        throw new Error("No conversation history to compact");
+      }
+
+      const session = reserveSession(
+        thread.id,
+        turnConfig.settings,
+        turnConfig.searchEnabled,
+      );
+      try {
+        await performCompaction(session, path, plan);
+      } catch (caught) {
+        if (session.controller.signal.aborted) {
+          throw new Error("Aborted");
+        }
+        const message =
+          caught instanceof Error ? caught.message : String(caught);
+        if (currentConversationIdRef.current === thread.id) {
+          setError(message);
+        }
+        throw caught;
+      } finally {
+        finishSession(session);
+        if (currentThreadIdRef.current === thread.id) {
+          await reloadThread(thread.id).catch(console.error);
+        }
+      }
+    },
+    [
+      currentConversationIdRef,
+      currentThreadId,
+      currentThreadIdRef,
+      finishSession,
+      performCompaction,
+      reloadThread,
+      reserveSession,
+      resolveTurnConfig,
       setError,
     ],
   );
@@ -459,6 +710,13 @@ export function useAssistantTurn(deps: TurnDeps) {
         typeof input === "string" ? [] : (input.attachments ?? []);
       const inputReasoningEffort =
         typeof input === "string" ? undefined : input.reasoningEffort;
+
+      const parsedCommand = parseCompactCommand(content);
+      if (parsedCommand.isCompact) {
+        await compactConversation(parsedCommand.customInstructions);
+        return;
+      }
+
       const selectedThreadId = currentThreadId;
       const conversationId = currentConversationId;
       const thread = selectedThreadId
@@ -498,17 +756,56 @@ export function useAssistantTurn(deps: TurnDeps) {
         ) {
           throw new Error("Aborted");
         }
-        const userMessage: DBMessage = {
+        const provisionalUserMessage: DBMessage = {
           id: uuidv4(),
           threadId: conversationId,
           role: "user",
           content: textBlocks(content),
           createdAt: Date.now(),
           parentId:
-            priorPath.length > 0
-              ? priorPath[priorPath.length - 1].id
-              : null,
+            priorPath.length > 0 ? priorPath[priorPath.length - 1].id : null,
           ...(attachments.length > 0 ? { attachments } : {}),
+        };
+
+        if (
+          thread &&
+          shouldAutoCompact(
+            priorPath,
+            turnConfig.settings,
+            provisionalUserMessage,
+          )
+        ) {
+          const plan = prepareCompaction(priorPath, {
+            mode: "auto",
+            contextWindow: session.settings.contextWindow,
+            keepRecentTokens: session.settings.keepRecentTokens,
+            compactionMaxOutputTokens:
+              session.settings.compactionMaxOutputTokens,
+            reservedTokens: estimateMessageTokens(provisionalUserMessage),
+          });
+          if (plan) {
+            try {
+              const compactionMsg = await performCompaction(
+                session,
+                priorPath,
+                plan,
+              );
+              priorPath = [...priorPath, compactionMsg];
+            } catch (compactErr) {
+              if (session.controller.signal.aborted) throw compactErr;
+              console.warn(
+                "Auto-compaction failed, continuing with uncompacted history:",
+                compactErr,
+              );
+            }
+          }
+        }
+
+        const userMessage: DBMessage = {
+          ...provisionalUserMessage,
+          createdAt: Date.now(),
+          parentId:
+            priorPath.length > 0 ? priorPath[priorPath.length - 1].id : null,
         };
         const chatHistory = buildHistory([...priorPath, userMessage]);
 
@@ -580,6 +877,8 @@ export function useAssistantTurn(deps: TurnDeps) {
       draftSearchOverridesRef,
       finishSession,
       isOwner,
+      performCompaction,
+      compactConversation,
       refreshThreads,
       reserveSession,
       resolveTurnConfig,
@@ -664,9 +963,7 @@ export function useAssistantTurn(deps: TurnDeps) {
 
         // If the original message has no children (e.g. empty/aborted response),
         // edit in-place instead of creating a branch.
-        const hasChildren = allMessages.some(
-          (m) => m.parentId === messageId,
-        );
+        const hasChildren = allMessages.some((m) => m.parentId === messageId);
 
         let effectiveMessageId: string;
         let messagesSnapshot: DBMessage[];
@@ -674,7 +971,8 @@ export function useAssistantTurn(deps: TurnDeps) {
         if (!hasChildren) {
           // In-place update
           const updatedContent = textBlocks(newContent);
-          const updatedAttachments = attachments.length > 0 ? attachments : undefined;
+          const updatedAttachments =
+            attachments.length > 0 ? attachments : undefined;
           await updateMessageContent(
             messageId,
             thread.id,
@@ -731,12 +1029,8 @@ export function useAssistantTurn(deps: TurnDeps) {
         if (editedMessageCommitted) {
           const message =
             caught instanceof Error ? caught.message : String(caught);
-          console.error(
-            "Assistant turn failed after saving the edit:",
-            caught,
-          );
-          if (currentConversationIdRef.current === thread.id)
-            setError(message);
+          console.error("Assistant turn failed after saving the edit:", caught);
+          if (currentConversationIdRef.current === thread.id) setError(message);
           return;
         }
         throw caught;
@@ -831,14 +1125,22 @@ export function useAssistantTurn(deps: TurnDeps) {
         parentId: message.parentId
           ? (idMap.get(message.parentId) ?? null)
           : null,
+        ...(message.compaction
+          ? {
+              compaction: {
+                ...message.compaction,
+                firstKeptMessageId: message.compaction.firstKeptMessageId
+                  ? (idMap.get(message.compaction.firstKeptMessageId) ?? null)
+                  : null,
+              },
+            }
+          : {}),
       }));
       const now = Date.now();
       await forkThread(
         {
           id: newThreadId,
-          title: sourceThread
-            ? `${sourceThread.title} (branch)`
-            : "New Chat",
+          title: sourceThread ? `${sourceThread.title} (branch)` : "New Chat",
           createdAt: now,
           updatedAt: now,
           activeLeafId: idMap.get(messageId)!,
@@ -867,13 +1169,52 @@ export function useAssistantTurn(deps: TurnDeps) {
       draftSearchOverridesRef.current.set(draftThreadId, next);
       invalidateSessions();
     }
-  }, [currentProfileFromDeps, currentThreadId, draftSearchOverridesRef, draftThreadId, refreshThreads, searchEnabled]);
+  }, [
+    currentProfileFromDeps,
+    currentThreadId,
+    draftSearchOverridesRef,
+    draftThreadId,
+    refreshThreads,
+    searchEnabled,
+  ]);
+
+  const editCompactionSummary = useCallback(
+    async (messageId: string, summary: string) => {
+      if (!currentThreadId) return;
+      const trimmed = summary.trim();
+      if (!trimmed) throw new Error("Summary cannot be empty");
+      const session = reserveSession(currentThreadId, DEFAULT_SETTINGS, false);
+      try {
+        await updateCompactionSummary(messageId, currentThreadId, trimmed);
+        await reloadThread(currentThreadId);
+      } finally {
+        finishSession(session);
+      }
+    },
+    [currentThreadId, finishSession, reloadThread, reserveSession],
+  );
+
+  const removeCompaction = useCallback(
+    async (messageId: string) => {
+      if (!currentThreadId) return;
+      const session = reserveSession(currentThreadId, DEFAULT_SETTINGS, false);
+      try {
+        await deleteCompactionMessage(messageId, currentThreadId);
+        await reloadThread(currentThreadId);
+      } finally {
+        finishSession(session);
+      }
+    },
+    [currentThreadId, finishSession, reloadThread, reserveSession],
+  );
 
   const clearError = useCallback(() => setError(null), [setError]);
 
   return {
     sessionsRef,
     sendMessage,
+    editCompactionSummary,
+    removeCompaction,
     stopStreaming,
     deleteThread,
     abortAllTurns,

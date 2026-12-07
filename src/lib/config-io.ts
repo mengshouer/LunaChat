@@ -293,6 +293,55 @@ export function parseImportProfiles(data: ExportData): ConfigProfile[] {
     ) {
       throw new Error("Invalid profile field: maxTokens");
     }
+    if (
+      raw.autoCompactEnabled !== undefined &&
+      typeof raw.autoCompactEnabled !== "boolean"
+    ) {
+      throw new Error("Invalid profile field: autoCompactEnabled");
+    }
+    if (
+      raw.contextWindow !== undefined &&
+      (typeof raw.contextWindow !== "number" ||
+        !Number.isInteger(raw.contextWindow) ||
+        raw.contextWindow < 4096)
+    ) {
+      throw new Error("Invalid profile field: contextWindow");
+    }
+    if (
+      raw.compactThresholdPercent !== undefined &&
+      (typeof raw.compactThresholdPercent !== "number" ||
+        !Number.isInteger(raw.compactThresholdPercent) ||
+        raw.compactThresholdPercent < 20 ||
+        raw.compactThresholdPercent > 95)
+    ) {
+      throw new Error("Invalid profile field: compactThresholdPercent");
+    }
+    if (
+      raw.compactionMaxOutputTokens !== undefined &&
+      (typeof raw.compactionMaxOutputTokens !== "number" ||
+        !Number.isInteger(raw.compactionMaxOutputTokens) ||
+        raw.compactionMaxOutputTokens < 256)
+    ) {
+      throw new Error("Invalid profile field: compactionMaxOutputTokens");
+    }
+
+    if (
+      raw.compactThreshold !== undefined &&
+      (typeof raw.compactThreshold !== "number" ||
+        !Number.isInteger(raw.compactThreshold) ||
+        raw.compactThreshold < 1000)
+    ) {
+      throw new Error("Invalid profile field: compactThreshold");
+    }
+
+    if (
+      raw.keepRecentTokens !== undefined &&
+      (typeof raw.keepRecentTokens !== "number" ||
+        !Number.isInteger(raw.keepRecentTokens) ||
+        raw.keepRecentTokens < 0)
+    ) {
+      throw new Error("Invalid profile field: keepRecentTokens");
+    }
     // Pre-mode files carried the search default per profile as `searchEnabled`.
     // Files on disk outlive the code, so the mapping lives in the import path
     // rather than in normalizeProfile, which only ever sees our own records.
@@ -465,7 +514,40 @@ function isValidAttachments(value: unknown): boolean {
   );
 }
 
-export function buildChatImportAggregates(chatData: ExportData["chatData"]): Array<{
+function isValidCompaction(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.summary === "string" &&
+    (value.firstKeptMessageId === undefined ||
+      value.firstKeptMessageId === null ||
+      typeof value.firstKeptMessageId === "string") &&
+    typeof value.tokensBefore === "number" &&
+    Number.isFinite(value.tokensBefore) &&
+    value.tokensBefore >= 0 &&
+    (value.customInstructions === undefined ||
+      typeof value.customInstructions === "string") &&
+    (value.source === "manual" ||
+      value.source === "auto" ||
+      value.source === "overflow")
+  );
+}
+
+function isValidUsage(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isRecord(value)) return false;
+  const validOptNum = (v: unknown) =>
+    v === undefined || (typeof v === "number" && Number.isFinite(v) && v >= 0);
+  return (
+    validOptNum(value.inputTokens) &&
+    validOptNum(value.outputTokens) &&
+    validOptNum(value.totalTokens)
+  );
+}
+
+export function buildChatImportAggregates(
+  chatData: ExportData["chatData"],
+): Array<{
   thread: Thread;
   messages: Message[];
 }> {
@@ -484,7 +566,8 @@ export function buildChatImportAggregates(chatData: ExportData["chatData"]): Arr
       typeof rawMessage.threadId !== "string" ||
       !rawMessage.threadId ||
       !["user", "assistant", "tool"].includes(rawMessage.role) ||
-      typeof rawMessage.content !== "string" && !Array.isArray(rawMessage.content) ||
+      (typeof rawMessage.content !== "string" &&
+        !Array.isArray(rawMessage.content)) ||
       typeof rawMessage.createdAt !== "number" ||
       !Number.isFinite(rawMessage.createdAt) ||
       (rawMessage.parentId !== undefined &&
@@ -500,7 +583,9 @@ export function buildChatImportAggregates(chatData: ExportData["chatData"]): Arr
           !Number.isFinite(rawMessage.thinkingDuration) ||
           rawMessage.thinkingDuration < 0)) ||
       !isValidToolCalls(rawMessage.toolCalls) ||
-      !isValidAttachments(rawMessage.attachments)
+      !isValidAttachments(rawMessage.attachments) ||
+      !isValidCompaction(rawMessage.compaction) ||
+      !isValidUsage(rawMessage.usage)
     ) {
       throw new Error("Invalid message in import file");
     }
@@ -579,6 +664,23 @@ export function buildChatImportAggregates(chatData: ExportData["chatData"]): Arr
           : undefined;
       }
       for (const id of path) visitState.set(id, "visited");
+    }
+    for (const message of messages) {
+      const firstKeptId = message.compaction?.firstKeptMessageId;
+      if (firstKeptId === undefined || firstKeptId === null) continue;
+      let ancestor = message.parentId
+        ? messagesById.get(message.parentId)
+        : undefined;
+      while (ancestor && ancestor.id !== firstKeptId) {
+        ancestor = ancestor.parentId
+          ? messagesById.get(ancestor.parentId)
+          : undefined;
+      }
+      if (!ancestor || ancestor.compaction) {
+        throw new Error(
+          `Compaction ${message.id} has an invalid retained-history reference`,
+        );
+      }
     }
     if (thread.activeLeafId && !ownIds.has(thread.activeLeafId)) {
       throw new Error(`Thread ${thread.id} has an invalid active leaf`);

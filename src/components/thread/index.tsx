@@ -15,6 +15,7 @@ import {
   AssistantMessageLoading,
   StreamingMessage,
 } from "./messages/ai";
+import { CompactionCard } from "./messages/compaction-card";
 import ThreadHistory from "./history";
 import { ThreadHeader } from "./header";
 import { ExportPanel } from "./export-panel";
@@ -37,6 +38,8 @@ export function Thread() {
     streamingBuiltinStatus,
     regenerate,
     editMessage,
+    editCompactionSummary,
+    removeCompaction,
     switchBranch,
     branchInfo,
     forkThreadFromMessage,
@@ -189,6 +192,20 @@ export function Thread() {
 
             <div className="flex flex-col gap-4">
               {messages.map((msg, idx) => {
+                if (msg.compaction) {
+                  return (
+                    <CompactionCard
+                      key={msg.id}
+                      message={msg}
+                      isStreaming={isStreaming}
+                      onEditSummary={(summary) =>
+                        editCompactionSummary(msg.id, summary)
+                      }
+                      onRemove={() => removeCompaction(msg.id)}
+                    />
+                  );
+                }
+
                 if (msg.role === "user") {
                   return (
                     <HumanMessage

@@ -1,4 +1,12 @@
-import type { ChatMessage, ToolCall, ProviderConfig, StreamCallbacks, BuiltinToolEvent } from "./llm/types";
+import type {
+  ChatMessage,
+  ToolCall,
+  ProviderConfig,
+  StreamCallbacks,
+  BuiltinToolEvent,
+  TokenUsage,
+  StreamCompletion,
+} from "./llm/types";
 import type { ToolRegistry, ToolContext } from "./tools/registry";
 import { getLLMClient } from "./llm/providers";
 
@@ -44,6 +52,8 @@ export async function runReactLoop(
     let iterContent = "";
     let iterToolCalls: ToolCall[] = [];
     let iterReasoningContent: string | undefined;
+    let iterUsage: TokenUsage | undefined;
+    let iterCompletion: StreamCompletion | undefined;
     // Per-iteration thinking window: first thinking token → first content
     // token (or stream end), so tool execution time is never included.
     let thinkingStart: number | null = null;
@@ -72,18 +82,29 @@ export async function runReactLoop(
           callbacks.onToolCallStart(tcs);
         },
         onBuiltinToolEvent: callbacks.onBuiltinToolEvent,
-        onDone: (content, toolCalls, reasoningContent) => {
+        onDone: (content, toolCalls, reasoningContent, usage, completion) => {
           if (thinkingStart !== null && thinkingEnd === null) {
             thinkingEnd = Date.now();
           }
           iterContent = content;
           iterToolCalls = toolCalls;
           iterReasoningContent = reasoningContent;
+          iterUsage = usage;
+          iterCompletion = completion;
         },
       } satisfies StreamCallbacks,
       systemPrompt,
       signal,
     );
+
+    // A truncated response may contain parseable arguments without having
+    // finished the tool request. Require completion before persisting a carrier
+    // or executing any calls from this iteration.
+    if (iterToolCalls.length > 0 && !iterCompletion?.complete) {
+      throw new Error(
+        `Tool calls did not complete successfully (${iterCompletion?.stopReason ?? "missing completion"})`,
+      );
+    }
 
     const assistantMsg: ChatMessage = {
       role: "assistant",
@@ -94,6 +115,7 @@ export async function runReactLoop(
         thinkingStart !== null && thinkingEnd !== null
           ? thinkingEnd - thinkingStart
           : undefined,
+      ...(iterUsage ? { usage: iterUsage } : {}),
     };
     assistantMessages.push(assistantMsg);
     conversationMessages.push(assistantMsg);

@@ -15,13 +15,36 @@ import { resolveLLMEndpoint } from "@/lib/llm/endpoints";
 import { createLLMHeaders } from "@/lib/llm/headers";
 import { normalizeModels, type ModelListItem } from "@/lib/llm/models";
 import { accessTokenHeader } from "@/lib/access-token";
+import {
+  DEFAULT_COMPACT_THRESHOLD_PERCENT,
+  DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS,
+  DEFAULT_KEEP_RECENT_TOKENS,
+} from "@/lib/compaction";
 
 const SEARCH_PROVIDER_CONFIGS: Record<
   string,
-  { label: string; apiKeyField: keyof Settings; apiKeyPlaceholder: string; baseUrlField: keyof Settings; defaultBaseUrl: string }
+  {
+    label: string;
+    apiKeyField: keyof Settings;
+    apiKeyPlaceholder: string;
+    baseUrlField: keyof Settings;
+    defaultBaseUrl: string;
+  }
 > = {
-  tavily: { label: "Tavily", apiKeyField: "tavilyApiKey", apiKeyPlaceholder: "tvly-...", baseUrlField: "tavilyBaseUrl", defaultBaseUrl: "https://api.tavily.com" },
-  exa: { label: "Exa", apiKeyField: "exaApiKey", apiKeyPlaceholder: "exa-...", baseUrlField: "exaBaseUrl", defaultBaseUrl: "https://api.exa.ai" },
+  tavily: {
+    label: "Tavily",
+    apiKeyField: "tavilyApiKey",
+    apiKeyPlaceholder: "tvly-...",
+    baseUrlField: "tavilyBaseUrl",
+    defaultBaseUrl: "https://api.tavily.com",
+  },
+  exa: {
+    label: "Exa",
+    apiKeyField: "exaApiKey",
+    apiKeyPlaceholder: "exa-...",
+    baseUrlField: "exaBaseUrl",
+    defaultBaseUrl: "https://api.exa.ai",
+  },
 };
 
 const failedModelOrigins = new Set<string>();
@@ -79,7 +102,9 @@ export function ProviderForm({ value: settings, onChange }: SettingsFormProps) {
     return `Failed to fetch models (${status})`;
   }
 
-  async function readModelsResponse(response: Response): Promise<ModelListItem[]> {
+  async function readModelsResponse(
+    response: Response,
+  ): Promise<ModelListItem[]> {
     const payload = await response.json().catch(() => null);
 
     if (!response.ok) {
@@ -128,12 +153,19 @@ export function ProviderForm({ value: settings, onChange }: SettingsFormProps) {
     setModelsError("");
 
     try {
-      const modelsUrl = resolveLLMEndpoint(settings.baseUrl, settings.provider, "models");
+      const modelsUrl = resolveLLMEndpoint(
+        settings.baseUrl,
+        settings.provider,
+        "models",
+      );
       const origin = getOrigin(modelsUrl);
       const requestMode = settings.requestMode ?? "auto";
       let response: Response;
 
-      if (requestMode === "server" || (requestMode === "auto" && failedModelOrigins.has(origin))) {
+      if (
+        requestMode === "server" ||
+        (requestMode === "auto" && failedModelOrigins.has(origin))
+      ) {
         response = await fetchModelsFromServer(controller.signal);
       } else if (requestMode === "client") {
         response = await fetchModelsFromClient(modelsUrl, controller.signal);
@@ -147,7 +179,9 @@ export function ProviderForm({ value: settings, onChange }: SettingsFormProps) {
         }
       }
 
-      const nextModels = (await readModelsResponse(response)).filter((model) => model.id);
+      const nextModels = (await readModelsResponse(response)).filter(
+        (model) => model.id,
+      );
       if (controller.signal.aborted) return;
       setModels(nextModels);
 
@@ -164,7 +198,8 @@ export function ProviderForm({ value: settings, onChange }: SettingsFormProps) {
       toast.success(`Fetched ${nextModels.length} model(s)`);
     } catch (error) {
       if (controller.signal.aborted) return;
-      const message = error instanceof Error ? error.message : "Failed to fetch models";
+      const message =
+        error instanceof Error ? error.message : "Failed to fetch models";
       setModelsError(message);
       toast.error(message);
     } finally {
@@ -233,14 +268,22 @@ export function ProviderForm({ value: settings, onChange }: SettingsFormProps) {
             disabled={modelsLoading || !settings.baseUrl.trim()}
             title="Fetch models"
           >
-            {modelsLoading ? <Loader2 className="animate-spin" /> : <RefreshCcw />}
+            {modelsLoading ? (
+              <Loader2 className="animate-spin" />
+            ) : (
+              <RefreshCcw />
+            )}
             Fetch
           </Button>
         </div>
         {models.length > 0 && (
           <select
             className="border-input bg-background text-sm rounded-md border px-3 py-2 w-full"
-            value={models.some((model) => model.id === settings.model) ? settings.model : ""}
+            value={
+              models.some((model) => model.id === settings.model)
+                ? settings.model
+                : ""
+            }
             onChange={(e) => onChange({ model: e.target.value })}
           >
             {!models.some((model) => model.id === settings.model) && (
@@ -253,7 +296,9 @@ export function ProviderForm({ value: settings, onChange }: SettingsFormProps) {
             ))}
           </select>
         )}
-        {modelsError && <p className="text-xs text-destructive">{modelsError}</p>}
+        {modelsError && (
+          <p className="text-xs text-destructive">{modelsError}</p>
+        )}
       </div>
 
       <div className="space-y-2">
@@ -281,7 +326,8 @@ export function ProviderForm({ value: settings, onChange }: SettingsFormProps) {
           <option value="server">Server only (/api/llm proxy)</option>
         </select>
         <p className="text-xs text-muted-foreground">
-          Auto: try browser fetch first, if it fails (e.g. CORS), fallback to server proxy.
+          Auto: try browser fetch first, if it fails (e.g. CORS), fallback to
+          server proxy.
         </p>
       </div>
 
@@ -306,7 +352,9 @@ export function ProviderForm({ value: settings, onChange }: SettingsFormProps) {
               if (!Number.isNaN(n)) onChange({ temperature: n });
             }}
           />
-          <p className="text-xs text-muted-foreground">Empty = provider default</p>
+          <p className="text-xs text-muted-foreground">
+            Empty = provider default
+          </p>
         </div>
         <div className="space-y-2">
           <Label htmlFor="maxTokens">Max Tokens</Label>
@@ -332,17 +380,19 @@ export function ProviderForm({ value: settings, onChange }: SettingsFormProps) {
           </p>
         </div>
       </div>
-
     </div>
   );
 }
 
 export function ToolsForm({ value: settings, onChange }: SettingsFormProps) {
-  const searchProviderConfig = SEARCH_PROVIDER_CONFIGS[settings.searchProvider] ?? null;
+  const searchProviderConfig =
+    SEARCH_PROVIDER_CONFIGS[settings.searchProvider] ?? null;
   const builtinSearchOn =
     (settings.provider === "openai-responses" &&
-      (settings.responseBuiltinTools?.web_search || settings.responseBuiltinTools?.web_search_preview)) ||
-    (settings.provider === "anthropic" && settings.anthropicBuiltinTools?.web_search);
+      (settings.responseBuiltinTools?.web_search ||
+        settings.responseBuiltinTools?.web_search_preview)) ||
+    (settings.provider === "anthropic" &&
+      settings.anthropicBuiltinTools?.web_search);
 
   return (
     <div className="flex flex-col gap-3">
@@ -355,13 +405,15 @@ export function ToolsForm({ value: settings, onChange }: SettingsFormProps) {
               Server-side tools executed by OpenAI. No API key required.
             </p>
           </div>
-          {([
-            { key: "web_search", label: "Web Search" },
-            { key: "web_search_preview", label: "Web Search Preview" },
-            { key: "image_generation", label: "Image Generation" },
-            { key: "code_interpreter", label: "Code Interpreter" },
-            { key: "file_search", label: "File Search" },
-          ] as const).map(({ key, label }) => (
+          {(
+            [
+              { key: "web_search", label: "Web Search" },
+              { key: "web_search_preview", label: "Web Search Preview" },
+              { key: "image_generation", label: "Image Generation" },
+              { key: "code_interpreter", label: "Code Interpreter" },
+              { key: "file_search", label: "File Search" },
+            ] as const
+          ).map(({ key, label }) => (
             <div key={key} className="flex items-center justify-between gap-4">
               <Label htmlFor={`builtin-${key}`} className="text-sm font-normal">
                 {label}
@@ -380,20 +432,28 @@ export function ToolsForm({ value: settings, onChange }: SettingsFormProps) {
               />
             </div>
           ))}
-          {(settings.responseBuiltinTools?.web_search || settings.responseBuiltinTools?.web_search_preview) && (
+          {(settings.responseBuiltinTools?.web_search ||
+            settings.responseBuiltinTools?.web_search_preview) && (
             <div className="flex items-center justify-between gap-4 pl-1">
-              <Label htmlFor="searchContextSize" className="text-xs text-muted-foreground">
+              <Label
+                htmlFor="searchContextSize"
+                className="text-xs text-muted-foreground"
+              >
                 Search Context Size
               </Label>
               <select
                 id="searchContextSize"
                 className="border-input bg-background text-xs rounded-md border px-2 py-1 w-24"
-                value={settings.responseBuiltinTools?.web_search_context_size ?? "medium"}
+                value={
+                  settings.responseBuiltinTools?.web_search_context_size ??
+                  "medium"
+                }
                 onChange={(e) =>
                   onChange({
                     responseBuiltinTools: {
                       ...settings.responseBuiltinTools,
-                      web_search_context_size: e.target.value as "low" | "medium" | "high",
+                      web_search_context_size: e.target.value as
+                        "low" | "medium" | "high",
                     },
                   })
                 }
@@ -406,13 +466,19 @@ export function ToolsForm({ value: settings, onChange }: SettingsFormProps) {
           )}
           {settings.responseBuiltinTools?.file_search && (
             <div className="space-y-1.5 pl-1">
-              <Label htmlFor="vectorStoreIds" className="text-xs text-muted-foreground">
+              <Label
+                htmlFor="vectorStoreIds"
+                className="text-xs text-muted-foreground"
+              >
                 Vector Store IDs (one per line)
               </Label>
               <textarea
                 id="vectorStoreIds"
                 placeholder="vs_abc123"
-                value={(settings.responseBuiltinTools?.file_search_vector_store_ids ?? []).join("\n")}
+                value={(
+                  settings.responseBuiltinTools?.file_search_vector_store_ids ??
+                  []
+                ).join("\n")}
                 onChange={(e) =>
                   onChange({
                     responseBuiltinTools: {
@@ -430,7 +496,9 @@ export function ToolsForm({ value: settings, onChange }: SettingsFormProps) {
           )}
           <div className="flex items-center justify-between gap-4 border-t pt-3">
             <div className="space-y-0.5">
-              <Label htmlFor="responseStore" className="text-sm font-normal">Store Responses</Label>
+              <Label htmlFor="responseStore" className="text-sm font-normal">
+                Store Responses
+              </Label>
               <p className="text-xs text-muted-foreground">
                 Prompt caching (50% input discount).
               </p>
@@ -438,7 +506,9 @@ export function ToolsForm({ value: settings, onChange }: SettingsFormProps) {
             <Switch
               id="responseStore"
               checked={settings.responseStore ?? true}
-              onCheckedChange={(checked) => onChange({ responseStore: checked })}
+              onCheckedChange={(checked) =>
+                onChange({ responseStore: checked })
+              }
             />
           </div>
         </section>
@@ -453,12 +523,17 @@ export function ToolsForm({ value: settings, onChange }: SettingsFormProps) {
               Server-side tools executed by Anthropic.
             </p>
           </div>
-          {([
-            { key: "web_search", label: "Web Search" },
-            { key: "code_execution", label: "Code Execution" },
-          ] as const).map(({ key, label }) => (
+          {(
+            [
+              { key: "web_search", label: "Web Search" },
+              { key: "code_execution", label: "Code Execution" },
+            ] as const
+          ).map(({ key, label }) => (
             <div key={key} className="flex items-center justify-between gap-4">
-              <Label htmlFor={`anthropic-${key}`} className="text-sm font-normal">
+              <Label
+                htmlFor={`anthropic-${key}`}
+                className="text-sm font-normal"
+              >
                 {label}
               </Label>
               <Switch
@@ -483,19 +558,24 @@ export function ToolsForm({ value: settings, onChange }: SettingsFormProps) {
         <section className="rounded-lg border p-4 space-y-4">
           <div>
             <h3 className="text-sm font-medium">
-              {settings.provider === "openai-responses" || settings.provider === "anthropic"
+              {settings.provider === "openai-responses" ||
+              settings.provider === "anthropic"
                 ? "Custom Search"
                 : "Web Search"}
             </h3>
             <p className="text-xs text-muted-foreground mt-0.5">
-              {settings.provider === "openai-responses" || settings.provider === "anthropic"
+              {settings.provider === "openai-responses" ||
+              settings.provider === "anthropic"
                 ? "Local search tool via third-party API. Used when built-in search is off."
                 : "Enable web search for the AI assistant via third-party API."}
             </p>
           </div>
 
           <div className="flex items-center justify-between gap-4">
-            <Label htmlFor="searchEnabledByDefault" className="text-sm font-normal">
+            <Label
+              htmlFor="searchEnabledByDefault"
+              className="text-sm font-normal"
+            >
               Enable by default
             </Label>
             <Switch
@@ -535,7 +615,9 @@ export function ToolsForm({ value: settings, onChange }: SettingsFormProps) {
                 <PasswordInput
                   id={searchProviderConfig.apiKeyField}
                   placeholder={searchProviderConfig.apiKeyPlaceholder}
-                  value={(settings[searchProviderConfig.apiKeyField] as string) ?? ""}
+                  value={
+                    (settings[searchProviderConfig.apiKeyField] as string) ?? ""
+                  }
                   onChange={(e) =>
                     onChange({
                       [searchProviderConfig.apiKeyField]: e.target.value,
@@ -551,7 +633,10 @@ export function ToolsForm({ value: settings, onChange }: SettingsFormProps) {
                 <Input
                   id={searchProviderConfig.baseUrlField}
                   placeholder={searchProviderConfig.defaultBaseUrl}
-                  value={(settings[searchProviderConfig.baseUrlField] as string) ?? ""}
+                  value={
+                    (settings[searchProviderConfig.baseUrlField] as string) ??
+                    ""
+                  }
                   onChange={(e) =>
                     onChange({
                       [searchProviderConfig.baseUrlField]: e.target.value,
@@ -568,6 +653,8 @@ export function ToolsForm({ value: settings, onChange }: SettingsFormProps) {
 }
 
 export function PromptForm({ value: settings, onChange }: SettingsFormProps) {
+  const autoCompactEnabled = settings.autoCompactEnabled ?? true;
+
   return (
     <div className="flex flex-col gap-4">
       <div className="space-y-2">
@@ -580,9 +667,148 @@ export function PromptForm({ value: settings, onChange }: SettingsFormProps) {
           className="min-h-48"
         />
         <p className="text-xs text-muted-foreground">
-          Instructions sent at the start of every conversation. Leave empty for provider default.
+          Instructions sent at the start of every conversation. Leave empty for
+          provider default.
         </p>
       </div>
+
+      <section className="rounded-lg border p-4 space-y-4">
+        <div className="flex items-center justify-between gap-4">
+          <div className="space-y-0.5">
+            <Label htmlFor="autoCompactEnabled" className="text-sm font-medium">
+              Auto Context Compaction
+            </Label>
+            <p className="text-xs text-muted-foreground">
+              Automatically summarize older messages when context approaches the
+              threshold.
+            </p>
+          </div>
+          <Switch
+            id="autoCompactEnabled"
+            checked={autoCompactEnabled}
+            onCheckedChange={(checked) =>
+              onChange({ autoCompactEnabled: checked })
+            }
+          />
+        </div>
+
+        {autoCompactEnabled && (
+          <div className="grid grid-cols-2 gap-4 pt-1">
+            <div className="space-y-2">
+              <Label htmlFor="contextWindow">Context Window</Label>
+              <Input
+                id="contextWindow"
+                type="number"
+                min="4096"
+                step="1024"
+                placeholder="e.g. 128000"
+                value={settings.contextWindow ?? ""}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === "") {
+                    onChange({ contextWindow: undefined });
+                    return;
+                  }
+                  const n = parseInt(v, 10);
+                  if (!Number.isNaN(n) && n >= 4096) {
+                    onChange({ contextWindow: n });
+                  }
+                }}
+              />
+              <p className="text-xs text-muted-foreground">
+                Provider model context size. Leave empty to use the legacy
+                absolute threshold.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="compactThresholdPercent">
+                Trigger Threshold (%)
+              </Label>
+              <Input
+                id="compactThresholdPercent"
+                type="number"
+                min="20"
+                max="95"
+                step="5"
+                placeholder={String(DEFAULT_COMPACT_THRESHOLD_PERCENT)}
+                value={settings.compactThresholdPercent ?? ""}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === "") {
+                    onChange({ compactThresholdPercent: undefined });
+                    return;
+                  }
+                  const n = parseInt(v, 10);
+                  if (!Number.isNaN(n) && n >= 20 && n <= 95) {
+                    onChange({ compactThresholdPercent: n });
+                  }
+                }}
+              />
+              <p className="text-xs text-muted-foreground">
+                Compact at this percentage of the context window (default{" "}
+                {DEFAULT_COMPACT_THRESHOLD_PERCENT}%).
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="keepRecentTokens">Keep Recent Tokens</Label>
+              <Input
+                id="keepRecentTokens"
+                type="number"
+                min="0"
+                step="1000"
+                placeholder={String(DEFAULT_KEEP_RECENT_TOKENS)}
+                value={settings.keepRecentTokens ?? ""}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === "") {
+                    onChange({ keepRecentTokens: undefined });
+                    return;
+                  }
+                  const n = parseInt(v, 10);
+                  if (!Number.isNaN(n) && n >= 0) {
+                    onChange({ keepRecentTokens: n });
+                  }
+                }}
+              />
+              <p className="text-xs text-muted-foreground">
+                Recent tokens kept raw (default{" "}
+                {DEFAULT_KEEP_RECENT_TOKENS.toLocaleString()}).
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="compactionMaxOutputTokens">
+                Summary Max Output Tokens
+              </Label>
+              <Input
+                id="compactionMaxOutputTokens"
+                type="number"
+                min="256"
+                step="256"
+                placeholder={String(DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS)}
+                value={settings.compactionMaxOutputTokens ?? ""}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === "") {
+                    onChange({ compactionMaxOutputTokens: undefined });
+                    return;
+                  }
+                  const n = parseInt(v, 10);
+                  if (!Number.isNaN(n) && n >= 256) {
+                    onChange({ compactionMaxOutputTokens: n });
+                  }
+                }}
+              />
+              <p className="text-xs text-muted-foreground">
+                Maximum output for the summary request (default{" "}
+                {DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS.toLocaleString()}).
+              </p>
+            </div>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

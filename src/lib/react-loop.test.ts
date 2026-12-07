@@ -58,7 +58,13 @@ describe("runReactLoop ordering", () => {
       async (_c, _m, _t, callbacks: StreamCallbacks) => {
         if (call++ === 0) {
           callbacks.onToolCall([{ id: "tc1", name: "net_search", args: {} }]);
-          callbacks.onDone("", [{ id: "tc1", name: "net_search", args: {} }]);
+          callbacks.onDone(
+            "",
+            [{ id: "tc1", name: "net_search", args: {} }],
+            undefined,
+            undefined,
+            { complete: true, stopReason: "tool_calls" },
+          );
         } else {
           callbacks.onDone("final answer", []);
         }
@@ -89,7 +95,13 @@ describe("runReactLoop ordering", () => {
     streamMock.mockImplementation(
       async (_c, _m, _t, callbacks: StreamCallbacks) => {
         if (call++ === 0) {
-          callbacks.onDone("", [{ id: "tc1", name: "net_search", args: {} }]);
+          callbacks.onDone(
+            "",
+            [{ id: "tc1", name: "net_search", args: {} }],
+            undefined,
+            undefined,
+            { complete: true, stopReason: "tool_calls" },
+          );
         } else {
           callbacks.onDone("done", []);
         }
@@ -109,6 +121,27 @@ describe("runReactLoop ordering", () => {
     expect(events.indexOf("persisted:tool")).toBeLessThan(
       events.indexOf("execute:tc1"),
     );
+  });
+
+  it("does not execute tool calls without explicit successful completion", async () => {
+    streamMock.mockImplementation(
+      async (_c, _m, _t, callbacks: StreamCallbacks) => {
+        callbacks.onDone("", [{ id: "tc1", name: "net_search", args: {} }]);
+      },
+    );
+    const events: string[] = [];
+
+    await expect(
+      runReactLoop(
+        config,
+        [],
+        makeRegistry(events),
+        toolContext,
+        "sys",
+        baseCallbacks(events),
+      ),
+    ).rejects.toThrow("missing completion");
+    expect(events).toEqual([]);
   });
 
   it("throws immediately on an already-aborted signal without any callback", async () => {

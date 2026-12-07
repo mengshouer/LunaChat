@@ -1,6 +1,6 @@
 import Dexie, { type EntityTable } from "dexie";
 import type { Attachment } from "./attachments";
-import type { ContentBlock } from "./llm/types";
+import type { ContentBlock, TokenUsage } from "./llm/types";
 import { getActivePath, chainByCreation } from "./message-tree";
 import type { AppConfigRecord } from "./settings-types";
 
@@ -14,6 +14,14 @@ export interface Thread {
   updatedAt: number;
   // Last message id of the active branch (message tree via Message.parentId)
   activeLeafId?: string;
+}
+
+export interface CompactionData {
+  summary: string;
+  firstKeptMessageId?: string | null;
+  tokensBefore: number;
+  customInstructions?: string;
+  source: "manual" | "auto" | "overflow";
 }
 
 export interface Message {
@@ -31,6 +39,8 @@ export interface Message {
   // Previous message on the same branch; null/undefined = root.
   // Sibling user messages (same parentId) are alternative branches.
   parentId?: string | null;
+  compaction?: CompactionData;
+  usage?: TokenUsage;
 }
 
 export interface ToolCallData {
@@ -172,6 +182,57 @@ export async function updateMessageContent(
   });
 }
 
+// Installs a validated checkpoint and, during overflow recovery, keeps the
+// pending user as the active leaf in the same transaction.
+export async function addCompactionMessage(
+  checkpoint: Message,
+  pendingUserId?: string,
+): Promise<Message | undefined> {
+  return db.transaction("rw", [db.threads, db.messages], async () => {
+    const thread = await db.threads.get(checkpoint.threadId);
+    if (!thread) throw new Error("Thread no longer exists");
+    if (
+      checkpoint.role !== "assistant" ||
+      !checkpoint.compaction?.summary.trim()
+    ) {
+      throw new Error("Invalid compaction checkpoint");
+    }
+    if (checkpoint.parentId) {
+      const parent = await db.messages.get(checkpoint.parentId);
+      if (!parent || parent.threadId !== checkpoint.threadId) {
+        throw new Error("Compaction parent no longer exists");
+      }
+    }
+    let pendingUser: Message | undefined;
+    if (pendingUserId) {
+      pendingUser = await db.messages.get(pendingUserId);
+      if (
+        !pendingUser ||
+        pendingUser.threadId !== checkpoint.threadId ||
+        pendingUser.role !== "user" ||
+        (pendingUser.parentId ?? null) !== (checkpoint.parentId ?? null) ||
+        thread.activeLeafId !== pendingUserId
+      ) {
+        throw new Error("Conversation changed during compaction");
+      }
+      pendingUser = { ...pendingUser, parentId: checkpoint.id };
+    } else if (
+      (thread.activeLeafId ?? null) !== (checkpoint.parentId ?? null)
+    ) {
+      throw new Error("Conversation changed during compaction");
+    }
+    await db.messages.add(checkpoint);
+    if (pendingUser) {
+      await db.messages.update(pendingUser.id, { parentId: checkpoint.id });
+    }
+    await db.threads.update(checkpoint.threadId, {
+      updatedAt: Date.now(),
+      activeLeafId: pendingUser?.id ?? checkpoint.id,
+    });
+    return pendingUser;
+  });
+}
+
 // A thread's first message write also binds the profile when the thread has no
 export async function addMessage(
   message: Message,
@@ -226,7 +287,10 @@ export async function deleteLastAssistantMessages(
     const toDelete: string[] = [];
     for (let i = path.length - 1; i >= 0; i--) {
       const msg = path[i];
-      if (msg.role === "assistant" || msg.role === "tool") {
+      if (
+        (msg.role === "assistant" || msg.role === "tool") &&
+        !msg.compaction
+      ) {
         toDelete.push(msg.id);
       } else {
         break;
@@ -239,6 +303,56 @@ export async function deleteLastAssistantMessages(
       updatedAt: Date.now(),
       activeLeafId: newLeaf?.id,
     });
+  });
+}
+
+export async function updateCompactionSummary(
+  messageId: string,
+  threadId: string,
+  summary: string,
+): Promise<void> {
+  await db.transaction("rw", [db.threads, db.messages], async () => {
+    const existing = await db.messages.get(messageId);
+    if (!existing || existing.threadId !== threadId || !existing.compaction) {
+      throw new Error("Compaction checkpoint not found");
+    }
+    await db.messages.update(messageId, {
+      compaction: {
+        ...existing.compaction,
+        summary,
+      },
+    });
+    await db.threads.update(threadId, { updatedAt: Date.now() });
+  });
+}
+
+// Removes a compaction checkpoint node and bridges its direct children back to
+// its parent so the surrounding conversation path remains intact.
+export async function deleteCompactionMessage(
+  messageId: string,
+  threadId: string,
+): Promise<void> {
+  await db.transaction("rw", [db.threads, db.messages], async () => {
+    const [target, thread] = await Promise.all([
+      db.messages.get(messageId),
+      db.threads.get(threadId),
+    ]);
+    if (!target || target.threadId !== threadId || !target.compaction) return;
+    const parentId = target.parentId ?? null;
+    await db.messages
+      .where("threadId")
+      .equals(threadId)
+      .filter((m) => m.parentId === messageId)
+      .modify({ parentId });
+    await db.messages.delete(messageId);
+    if (thread) {
+      await db.threads.update(threadId, {
+        updatedAt: Date.now(),
+        ...(thread.activeLeafId === messageId
+          ? { activeLeafId: parentId ?? undefined }
+          : {}),
+      });
+    }
   });
 }
 
