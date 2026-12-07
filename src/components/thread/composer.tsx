@@ -283,6 +283,14 @@ export function Composer({
     messages.length > 0 && !messages[messages.length - 1]?.compaction;
 
   const handleCompactClick = useCallback(async () => {
+    if (
+      !window.confirm(
+        "Compact conversation context?\n\nOlder messages will be summarized for future replies. The original messages will be kept.",
+      )
+    ) {
+      return;
+    }
+
     const trimmed = input.trim();
     const command = parseCompactCommand(trimmed).isCompact
       ? trimmed
