@@ -25,7 +25,9 @@ import {
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
+import type { MessageAnchor } from "@/lib/message-navigation";
 import { useTheme } from "@/providers/ThemeProvider";
+import { MessageNavigation } from "./message-navigation";
 import type { ConfigTransfer } from "./use-config-transfer";
 
 export function ThreadHeader({
@@ -43,6 +45,10 @@ export function ThreadHeader({
   onSelectProfile,
   onSetDefaultProfile,
   transfer,
+  messageAnchors,
+  activeMessageId,
+  onJumpToMessage,
+  conversationKey,
 }: {
   historyOpen: boolean;
   onOpenHistory: () => void;
@@ -58,6 +64,10 @@ export function ThreadHeader({
   onSelectProfile: (id: string) => void;
   onSetDefaultProfile: (id: string) => void;
   transfer: ConfigTransfer;
+  messageAnchors: MessageAnchor[];
+  activeMessageId: string | null;
+  onJumpToMessage: (id: string) => void;
+  conversationKey: string;
 }) {
   const { resolvedTheme, toggleTheme } = useTheme();
 
@@ -79,6 +89,13 @@ export function ThreadHeader({
           {title}
         </h2>
       )}
+
+      <MessageNavigation
+        key={conversationKey}
+        anchors={messageAnchors}
+        activeMessageId={activeMessageId}
+        onJump={onJumpToMessage}
+      />
 
       <div className="flex items-center gap-1">
         {/* Profile switcher */}

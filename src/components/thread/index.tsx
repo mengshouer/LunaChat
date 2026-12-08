@@ -1,39 +1,39 @@
 "use client";
 
-import { useState, useMemo, useEffect } from "react";
-import { useStickToBottom } from "use-stick-to-bottom";
 import { AnimatePresence } from "framer-motion";
 import { Settings } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { toast } from "sonner";
+import { useStickToBottom } from "use-stick-to-bottom";
+import { SettingsPanel } from "@/components/settings";
+import { PassphraseDialog } from "@/components/settings/passphrase-dialog";
+import { SecurityDialog } from "@/components/settings/security-dialog";
+import { UnlockDialog } from "@/components/settings/unlock-dialog";
 import { Button } from "@/components/ui/button";
-import { useChat } from "@/providers/chat";
-import { useThreads } from "@/providers/ThreadProvider";
-import { useSettings } from "@/providers/SettingsProvider";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
 import type { Message as DBMessage } from "@/lib/db";
 import {
   getMessageAnchorId,
   getMessageAnchors,
 } from "@/lib/message-navigation";
 import { cn } from "@/lib/utils";
-import { HumanMessage } from "./messages/human";
+import { useChat } from "@/providers/chat";
+import { useSettings } from "@/providers/SettingsProvider";
+import { useThreads } from "@/providers/ThreadProvider";
+import { Composer } from "./composer";
+import { ExportPanel } from "./export-panel";
+import { ThreadHeader } from "./header";
+import ThreadHistory from "./history";
+import { MobileMessageNavigation } from "./message-navigation";
 import {
   AssistantMessage,
   AssistantMessageLoading,
   StreamingMessage,
 } from "./messages/ai";
 import { CompactionCard } from "./messages/compaction-card";
-import ThreadHistory from "./history";
-import { ThreadHeader } from "./header";
-import { ExportPanel } from "./export-panel";
-import { Composer } from "./composer";
-import { MessageNavigation } from "./message-navigation";
-import { useMessageNavigation } from "./use-message-navigation";
+import { HumanMessage } from "./messages/human";
 import { useConfigTransfer } from "./use-config-transfer";
-import { useMediaQuery } from "@/hooks/useMediaQuery";
-import { SettingsPanel } from "@/components/settings";
-import { SecurityDialog } from "@/components/settings/security-dialog";
-import { UnlockDialog } from "@/components/settings/unlock-dialog";
-import { PassphraseDialog } from "@/components/settings/passphrase-dialog";
-import { toast } from "sonner";
+import { useMessageNavigation } from "./use-message-navigation";
 
 export function Thread() {
   const {
@@ -174,6 +174,10 @@ export function Thread() {
             )
           }
           transfer={transfer}
+          messageAnchors={messageAnchors}
+          activeMessageId={activeMessageId}
+          onJumpToMessage={jumpToMessage}
+          conversationKey={currentConversationId}
         />
 
         {transfer.showExportPanel && <ExportPanel transfer={transfer} />}
@@ -297,7 +301,7 @@ export function Thread() {
               </div>
             </div>
           </div>
-          <MessageNavigation
+          <MobileMessageNavigation
             key={currentConversationId}
             anchors={messageAnchors}
             activeMessageId={activeMessageId}
