@@ -106,7 +106,7 @@ export function MessageNavigation({
           size="sm"
           aria-label={`Open message outline, question ${Math.max(1, activeIndex + 1)} of ${anchors.length}`}
           title="Message outline"
-          className="hidden h-8 shrink-0 gap-1.5 lg:inline-flex"
+          className="hidden h-8 shrink-0 gap-1.5 lg:mr-2 lg:inline-flex"
         >
           <List className="size-4" />
           <span className="text-xs tabular-nums">
