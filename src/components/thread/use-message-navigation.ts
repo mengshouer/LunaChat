@@ -17,6 +17,7 @@ interface MessageNavigationOptions {
   conversationKey: string;
   scrollRef: RefObject<HTMLElement | null>;
   contentRef: RefObject<HTMLElement | null>;
+  messageListRef: RefObject<HTMLElement | null>;
   stopScroll: () => void;
 }
 
@@ -25,6 +26,7 @@ export function useMessageNavigation({
   conversationKey,
   scrollRef,
   contentRef,
+  messageListRef,
   stopScroll,
 }: MessageNavigationOptions) {
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null);
@@ -46,7 +48,8 @@ export function useMessageNavigation({
   useEffect(() => {
     const scroll = scrollRef.current;
     const content = contentRef.current;
-    if (!scroll || !content || anchors.length === 0) {
+    const messageList = messageListRef.current;
+    if (!scroll || !content || !messageList || anchors.length === 0) {
       setActiveMessageId(null);
       return;
     }
@@ -58,7 +61,8 @@ export function useMessageNavigation({
         : [];
     });
     let positions: number[] = [];
-    let frame = 0;
+    let frame: number | null = null;
+    let needsMeasure = false;
 
     const updateActiveMessage = () => {
       const index = getActiveMessageIndex(
@@ -91,19 +95,33 @@ export function useMessageNavigation({
           }
         }
       }
-      updateActiveMessage();
     };
-    const onScroll = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(updateActiveMessage);
+    const scheduleUpdate = (measurePositions: boolean) => {
+      needsMeasure ||= measurePositions;
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        if (needsMeasure) {
+          needsMeasure = false;
+          measure();
+        }
+        updateActiveMessage();
+      });
     };
+    const onLayoutResize: ResizeObserverCallback = (entries) => {
+      scheduleUpdate(entries.some((entry) => entry.target !== content));
+    };
+    const onScroll = () => scheduleUpdate(false);
     const cancelAlignment = () => {
       pendingTargetRef.current = null;
     };
 
     measure();
-    const observer = new ResizeObserver(measure);
+    updateActiveMessage();
+    // Streaming grows outside messageList, so content-only resizes reuse positions.
+    const observer = new ResizeObserver(onLayoutResize);
     observer.observe(content);
+    observer.observe(messageList);
     observer.observe(scroll);
     scroll.addEventListener("scroll", onScroll, { passive: true });
     scroll.addEventListener("wheel", cancelAlignment, { passive: true });
@@ -111,7 +129,7 @@ export function useMessageNavigation({
     scroll.addEventListener("pointerdown", cancelAlignment, { passive: true });
     scroll.addEventListener("keydown", cancelAlignment);
     return () => {
-      cancelAnimationFrame(frame);
+      if (frame !== null) cancelAnimationFrame(frame);
       observer.disconnect();
       scroll.removeEventListener("scroll", onScroll);
       scroll.removeEventListener("wheel", cancelAlignment);
@@ -119,7 +137,14 @@ export function useMessageNavigation({
       scroll.removeEventListener("pointerdown", cancelAlignment);
       scroll.removeEventListener("keydown", cancelAlignment);
     };
-  }, [anchors, contentRef, conversationKey, scrollRef, stopScroll]);
+  }, [
+    anchors,
+    contentRef,
+    conversationKey,
+    messageListRef,
+    scrollRef,
+    stopScroll,
+  ]);
 
   const jumpToMessage = useCallback(
     (id: string) => {
@@ -142,7 +167,8 @@ export function useMessageNavigation({
       const reduceMotion = window.matchMedia(
         "(prefers-reduced-motion: reduce)",
       ).matches;
-      const nearby = Math.abs(scroll.scrollTop - top) <= scroll.clientHeight * 3;
+      const nearby =
+        Math.abs(scroll.scrollTop - top) <= scroll.clientHeight * 3;
       scroll.scrollTo({
         top,
         behavior: reduceMotion || !nearby ? "auto" : "smooth",

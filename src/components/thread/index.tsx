@@ -2,7 +2,7 @@
 
 import { AnimatePresence } from "framer-motion";
 import { Settings } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useStickToBottom } from "use-stick-to-bottom";
 import { SettingsPanel } from "@/components/settings";
@@ -83,6 +83,7 @@ export function Thread() {
 
   const { isAtBottom, scrollToBottom, scrollRef, contentRef, stopScroll } =
     useStickToBottom();
+  const messageListRef = useRef<HTMLDivElement>(null);
   const messageAnchors = useMemo(() => getMessageAnchors(messages), [messages]);
   const { activeMessageId, highlightedMessageId, jumpToMessage } =
     useMessageNavigation({
@@ -90,6 +91,7 @@ export function Thread() {
       conversationKey: currentConversationId,
       scrollRef,
       contentRef,
+      messageListRef,
       stopScroll,
     });
 
@@ -110,8 +112,9 @@ export function Thread() {
     () => threads.find((thread) => thread.id === currentThreadId),
     [currentThreadId, threads],
   );
-  const selectedProfileId = currentThread?.configId
-    ?? (currentThreadId ? activeProfileId : (draftProfileId ?? activeProfileId));
+  const selectedProfileId =
+    currentThread?.configId ??
+    (currentThreadId ? activeProfileId : (draftProfileId ?? activeProfileId));
   const validConversationIds = useMemo(
     () => [...threads.map((thread) => thread.id), draftThreadId],
     [draftThreadId, threads],
@@ -132,7 +135,9 @@ export function Thread() {
       await regenerate();
     } catch (error) {
       toast.error(
-        error instanceof Error ? error.message : "Failed to regenerate response",
+        error instanceof Error
+          ? error.message
+          : "Failed to regenerate response",
       );
     }
   };
@@ -162,14 +167,18 @@ export function Thread() {
           onSelectProfile={(id) =>
             void bindCurrentThreadProfile(id).catch((error) =>
               toast.error(
-                error instanceof Error ? error.message : "Failed to select profile",
+                error instanceof Error
+                  ? error.message
+                  : "Failed to select profile",
               ),
             )
           }
           onSetDefaultProfile={(id) =>
             void switchProfile(id).catch((error) =>
               toast.error(
-                error instanceof Error ? error.message : "Failed to set default profile",
+                error instanceof Error
+                  ? error.message
+                  : "Failed to set default profile",
               ),
             )
           }
@@ -189,7 +198,7 @@ export function Thread() {
               ref={contentRef}
               className={cn(
                 "w-full px-4 py-6",
-                messageAnchors.length > 0 && "pb-20 lg:pb-6",
+                messageAnchors.length > 1 && "pb-20 lg:pb-6",
               )}
             >
               {!currentThreadId && messages.length === 0 && !isStreaming && (
@@ -215,70 +224,74 @@ export function Thread() {
               )}
 
               <div className="flex flex-col gap-4">
-                {messages.map((msg, idx) => {
-                  if (msg.compaction) {
-                    return (
-                      <CompactionCard
-                        key={msg.id}
-                        message={msg}
-                        isStreaming={isStreaming}
-                        onEditSummary={(summary) =>
-                          editCompactionSummary(msg.id, summary)
-                        }
-                        onRemove={() => removeCompaction(msg.id)}
-                      />
-                    );
-                  }
-
-                  if (msg.role === "user") {
-                    return (
-                      <div
-                        key={msg.id}
-                        id={getMessageAnchorId(msg.id)}
-                        tabIndex={-1}
-                        className={cn(
-                          "min-w-0 scroll-mt-6 rounded-2xl outline-none transition-shadow motion-reduce:transition-none",
-                          highlightedMessageId === msg.id &&
-                            "ring-2 ring-primary/40 ring-offset-4 ring-offset-background",
-                        )}
-                      >
-                        <HumanMessage
+                <div ref={messageListRef} className="flex flex-col gap-4">
+                  {messages.map((msg, idx) => {
+                    if (msg.compaction) {
+                      return (
+                        <CompactionCard
+                          key={msg.id}
                           message={msg}
                           isStreaming={isStreaming}
-                          onEditSubmit={(newContent, attachmentEdit) =>
-                            editMessage(msg.id, newContent, attachmentEdit)
+                          onEditSummary={(summary) =>
+                            editCompactionSummary(msg.id, summary)
                           }
-                          branchIndex={branchInfo[msg.id]?.index}
-                          branchCount={branchInfo[msg.id]?.count}
-                          onSwitchBranch={(direction) =>
-                            switchBranch(msg.id, direction)
-                          }
+                          onRemove={() => removeCompaction(msg.id)}
                         />
-                      </div>
+                      );
+                    }
+
+                    if (msg.role === "user") {
+                      return (
+                        <div
+                          key={msg.id}
+                          id={getMessageAnchorId(msg.id)}
+                          tabIndex={-1}
+                          className={cn(
+                            "min-w-0 scroll-mt-6 rounded-2xl outline-none transition-shadow motion-reduce:transition-none",
+                            highlightedMessageId === msg.id &&
+                              "ring-2 ring-primary/40 ring-offset-4 ring-offset-background",
+                          )}
+                        >
+                          <HumanMessage
+                            message={msg}
+                            isStreaming={isStreaming}
+                            onEditSubmit={(newContent, attachmentEdit) =>
+                              editMessage(msg.id, newContent, attachmentEdit)
+                            }
+                            branchIndex={branchInfo[msg.id]?.index}
+                            branchCount={branchInfo[msg.id]?.count}
+                            onSwitchBranch={(direction) =>
+                              switchBranch(msg.id, direction)
+                            }
+                          />
+                        </div>
+                      );
+                    }
+
+                    if (
+                      msg.role === "tool" &&
+                      msg.toolCallId &&
+                      toolResultByCallId[msg.toolCallId]
+                    ) {
+                      return null;
+                    }
+
+                    return (
+                      <AssistantMessage
+                        key={msg.id}
+                        message={msg}
+                        isLoading={isStreaming}
+                        isLastMessage={
+                          idx === messages.length - 1 && !isStreaming
+                        }
+                        handleRegenerate={handleRegenerate}
+                        handleFork={() => forkThreadFromMessage(msg.id)}
+                        hideToolCalls={hideToolCalls}
+                        toolResultByCallId={toolResultByCallId}
+                      />
                     );
-                  }
-
-                  if (
-                    msg.role === "tool" &&
-                    msg.toolCallId &&
-                    toolResultByCallId[msg.toolCallId]
-                  ) {
-                    return null;
-                  }
-
-                  return (
-                    <AssistantMessage
-                      key={msg.id}
-                      message={msg}
-                      isLoading={isStreaming}
-                      isLastMessage={idx === messages.length - 1 && !isStreaming}
-                      handleRegenerate={handleRegenerate}
-                      handleFork={() => forkThreadFromMessage(msg.id)}
-                      hideToolCalls={hideToolCalls}
-                      toolResultByCallId={toolResultByCallId}
-                    />
-                  );
-                })}
+                  })}
+                </div>
 
                 {isStreaming &&
                   (streamingContent ||
