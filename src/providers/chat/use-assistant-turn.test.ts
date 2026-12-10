@@ -129,7 +129,6 @@ async function mountTurn(
   const reloaded = deferred();
   let visibleError: string | null = null;
   const currentThreadIdRef = { current: "t1" as string | null };
-  const noop = () => {};
   const asyncNoop = async () => {};
   const deps: TurnDeps = {
     currentThreadId: "t1",

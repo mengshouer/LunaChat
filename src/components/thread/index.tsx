@@ -1,31 +1,39 @@
 "use client";
 
-import { useState, useMemo, useEffect } from "react";
-import { useStickToBottom } from "use-stick-to-bottom";
 import { AnimatePresence } from "framer-motion";
 import { Settings } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import { useStickToBottom } from "use-stick-to-bottom";
+import { SettingsPanel } from "@/components/settings";
+import { PassphraseDialog } from "@/components/settings/passphrase-dialog";
+import { SecurityDialog } from "@/components/settings/security-dialog";
+import { UnlockDialog } from "@/components/settings/unlock-dialog";
 import { Button } from "@/components/ui/button";
-import { useChat } from "@/providers/chat";
-import { useThreads } from "@/providers/ThreadProvider";
-import { useSettings } from "@/providers/SettingsProvider";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
 import type { Message as DBMessage } from "@/lib/db";
-import { HumanMessage } from "./messages/human";
+import {
+  getMessageAnchorId,
+  getMessageAnchors,
+} from "@/lib/message-navigation";
+import { cn } from "@/lib/utils";
+import { useChat } from "@/providers/chat";
+import { useSettings } from "@/providers/SettingsProvider";
+import { useThreads } from "@/providers/ThreadProvider";
+import { Composer } from "./composer";
+import { ExportPanel } from "./export-panel";
+import { ThreadHeader } from "./header";
+import ThreadHistory from "./history";
+import { MobileMessageNavigation } from "./message-navigation";
 import {
   AssistantMessage,
   AssistantMessageLoading,
   StreamingMessage,
 } from "./messages/ai";
 import { CompactionCard } from "./messages/compaction-card";
-import ThreadHistory from "./history";
-import { ThreadHeader } from "./header";
-import { ExportPanel } from "./export-panel";
-import { Composer } from "./composer";
+import { HumanMessage } from "./messages/human";
 import { useConfigTransfer } from "./use-config-transfer";
-import { SettingsPanel } from "@/components/settings";
-import { SecurityDialog } from "@/components/settings/security-dialog";
-import { UnlockDialog } from "@/components/settings/unlock-dialog";
-import { PassphraseDialog } from "@/components/settings/passphrase-dialog";
-import { toast } from "sonner";
+import { useMessageNavigation } from "./use-message-navigation";
 
 export function Thread() {
   const {
@@ -58,16 +66,12 @@ export function Thread() {
   } = useThreads();
   const { profiles, activeProfileId, switchProfile } = useSettings();
   const [hideToolCalls, setHideToolCalls] = useState(false);
-  // SSR and first client render both default to closed so the header toggle
-  // matches the server HTML (no hydration mismatch). The sidebar is then
-  // opened on desktop after mount; mobile stays closed so the history sheet
-  // doesn't cover the conversation on first load.
+  // Keep desktop History visible by default, but never carry its open state into mobile.
+  const isLargeScreen = useMediaQuery("(min-width: 1024px)");
   const [historyOpen, setHistoryOpen] = useState(false);
   useEffect(() => {
-    if (window.matchMedia("(min-width: 1024px)").matches) {
-      setHistoryOpen(true);
-    }
-  }, []);
+    setHistoryOpen(isLargeScreen);
+  }, [isLargeScreen]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
   const [unlockOpen, setUnlockOpen] = useState(false);
@@ -77,8 +81,19 @@ export function Thread() {
     onRequireUnlock: () => setUnlockOpen(true),
   });
 
-  const { isAtBottom, scrollToBottom, scrollRef, contentRef } =
+  const { isAtBottom, scrollToBottom, scrollRef, contentRef, stopScroll } =
     useStickToBottom();
+  const messageListRef = useRef<HTMLDivElement>(null);
+  const messageAnchors = useMemo(() => getMessageAnchors(messages), [messages]);
+  const { activeMessageId, highlightedMessageId, jumpToMessage } =
+    useMessageNavigation({
+      anchors: messageAnchors,
+      conversationKey: currentConversationId,
+      scrollRef,
+      contentRef,
+      messageListRef,
+      stopScroll,
+    });
 
   const toolResultByCallId = useMemo(() => {
     return messages.reduce<Record<string, DBMessage>>((acc, m) => {
@@ -97,8 +112,9 @@ export function Thread() {
     () => threads.find((thread) => thread.id === currentThreadId),
     [currentThreadId, threads],
   );
-  const selectedProfileId = currentThread?.configId
-    ?? (currentThreadId ? activeProfileId : (draftProfileId ?? activeProfileId));
+  const selectedProfileId =
+    currentThread?.configId ??
+    (currentThreadId ? activeProfileId : (draftProfileId ?? activeProfileId));
   const validConversationIds = useMemo(
     () => [...threads.map((thread) => thread.id), draftThreadId],
     [draftThreadId, threads],
@@ -119,7 +135,9 @@ export function Thread() {
       await regenerate();
     } catch (error) {
       toast.error(
-        error instanceof Error ? error.message : "Failed to regenerate response",
+        error instanceof Error
+          ? error.message
+          : "Failed to regenerate response",
       );
     }
   };
@@ -149,123 +167,159 @@ export function Thread() {
           onSelectProfile={(id) =>
             void bindCurrentThreadProfile(id).catch((error) =>
               toast.error(
-                error instanceof Error ? error.message : "Failed to select profile",
+                error instanceof Error
+                  ? error.message
+                  : "Failed to select profile",
               ),
             )
           }
           onSetDefaultProfile={(id) =>
             void switchProfile(id).catch((error) =>
               toast.error(
-                error instanceof Error ? error.message : "Failed to set default profile",
+                error instanceof Error
+                  ? error.message
+                  : "Failed to set default profile",
               ),
             )
           }
           transfer={transfer}
+          messageAnchors={messageAnchors}
+          activeMessageId={activeMessageId}
+          onJumpToMessage={jumpToMessage}
+          conversationKey={currentConversationId}
         />
 
         {transfer.showExportPanel && <ExportPanel transfer={transfer} />}
 
         {/* Messages area */}
-        <div ref={scrollRef} className="flex-1 overflow-y-auto">
-          <div ref={contentRef} className="w-full px-4 py-6">
-            {!currentThreadId && messages.length === 0 && !isStreaming && (
-              <div className="flex items-center justify-center h-full min-h-[50vh]">
-                <div className="text-center text-muted-foreground">
-                  <h2 className="text-2xl font-semibold mb-2">LunaChat</h2>
-                  <p className="text-sm">
-                    {isConfigured
-                      ? "Start a conversation"
-                      : "Set Base URL and Model to get started"}
-                  </p>
-                  {!isConfigured && (
-                    <Button
-                      variant="outline"
-                      className="mt-4"
-                      onClick={openProfileSettings}
-                    >
-                      <Settings className="size-4 mr-2" /> Open Settings
-                    </Button>
-                  )}
+        <div className="relative flex min-h-0 flex-1">
+          <div ref={scrollRef} className="min-w-0 flex-1 overflow-y-auto">
+            <div
+              ref={contentRef}
+              className={cn(
+                "w-full px-4 py-6",
+                messageAnchors.length > 1 && "pb-20 lg:pb-6",
+              )}
+            >
+              {!currentThreadId && messages.length === 0 && !isStreaming && (
+                <div className="flex items-center justify-center h-full min-h-[50vh]">
+                  <div className="text-center text-muted-foreground">
+                    <h2 className="text-2xl font-semibold mb-2">LunaChat</h2>
+                    <p className="text-sm">
+                      {isConfigured
+                        ? "Start a conversation"
+                        : "Set Base URL and Model to get started"}
+                    </p>
+                    {!isConfigured && (
+                      <Button
+                        variant="outline"
+                        className="mt-4"
+                        onClick={openProfileSettings}
+                      >
+                        <Settings className="size-4 mr-2" /> Open Settings
+                      </Button>
+                    )}
+                  </div>
                 </div>
+              )}
+
+              <div className="flex flex-col gap-4">
+                <div ref={messageListRef} className="flex flex-col gap-4">
+                  {messages.map((msg, idx) => {
+                    if (msg.compaction) {
+                      return (
+                        <CompactionCard
+                          key={msg.id}
+                          message={msg}
+                          isStreaming={isStreaming}
+                          onEditSummary={(summary) =>
+                            editCompactionSummary(msg.id, summary)
+                          }
+                          onRemove={() => removeCompaction(msg.id)}
+                        />
+                      );
+                    }
+
+                    if (msg.role === "user") {
+                      return (
+                        <div
+                          key={msg.id}
+                          id={getMessageAnchorId(msg.id)}
+                          tabIndex={-1}
+                          className={cn(
+                            "min-w-0 scroll-mt-6 rounded-2xl outline-none transition-shadow motion-reduce:transition-none",
+                            highlightedMessageId === msg.id &&
+                              "ring-2 ring-primary/40 ring-offset-4 ring-offset-background",
+                          )}
+                        >
+                          <HumanMessage
+                            message={msg}
+                            isStreaming={isStreaming}
+                            onEditSubmit={(newContent, attachmentEdit) =>
+                              editMessage(msg.id, newContent, attachmentEdit)
+                            }
+                            branchIndex={branchInfo[msg.id]?.index}
+                            branchCount={branchInfo[msg.id]?.count}
+                            onSwitchBranch={(direction) =>
+                              switchBranch(msg.id, direction)
+                            }
+                          />
+                        </div>
+                      );
+                    }
+
+                    if (
+                      msg.role === "tool" &&
+                      msg.toolCallId &&
+                      toolResultByCallId[msg.toolCallId]
+                    ) {
+                      return null;
+                    }
+
+                    return (
+                      <AssistantMessage
+                        key={msg.id}
+                        message={msg}
+                        isLoading={isStreaming}
+                        isLastMessage={
+                          idx === messages.length - 1 && !isStreaming
+                        }
+                        handleRegenerate={handleRegenerate}
+                        handleFork={() => forkThreadFromMessage(msg.id)}
+                        hideToolCalls={hideToolCalls}
+                        toolResultByCallId={toolResultByCallId}
+                      />
+                    );
+                  })}
+                </div>
+
+                {isStreaming &&
+                  (streamingContent ||
+                    streamingThinking ||
+                    streamingToolCalls.length > 0) && (
+                    <StreamingMessage
+                      content={streamingContent}
+                      toolCalls={streamingToolCalls}
+                      thinkingContent={streamingThinking}
+                      thinkingStartTime={thinkingStartTime}
+                    />
+                  )}
+
+                {isStreaming &&
+                  !streamingContent &&
+                  !streamingThinking &&
+                  streamingToolCalls.length === 0 && (
+                    <AssistantMessageLoading status={streamingBuiltinStatus} />
+                  )}
               </div>
-            )}
-
-            <div className="flex flex-col gap-4">
-              {messages.map((msg, idx) => {
-                if (msg.compaction) {
-                  return (
-                    <CompactionCard
-                      key={msg.id}
-                      message={msg}
-                      isStreaming={isStreaming}
-                      onEditSummary={(summary) =>
-                        editCompactionSummary(msg.id, summary)
-                      }
-                      onRemove={() => removeCompaction(msg.id)}
-                    />
-                  );
-                }
-
-                if (msg.role === "user") {
-                  return (
-                    <HumanMessage
-                      key={msg.id}
-                      message={msg}
-                      isStreaming={isStreaming}
-                      onEditSubmit={(newContent, attachmentEdit) =>
-                        editMessage(msg.id, newContent, attachmentEdit)
-                      }
-                      branchIndex={branchInfo[msg.id]?.index}
-                      branchCount={branchInfo[msg.id]?.count}
-                      onSwitchBranch={(direction) =>
-                        switchBranch(msg.id, direction)
-                      }
-                    />
-                  );
-                }
-
-                if (
-                  msg.role === "tool" &&
-                  msg.toolCallId &&
-                  toolResultByCallId[msg.toolCallId]
-                ) {
-                  return null;
-                }
-
-                return (
-                  <AssistantMessage
-                    key={msg.id}
-                    message={msg}
-                    isLoading={isStreaming}
-                    isLastMessage={idx === messages.length - 1 && !isStreaming}
-                    handleRegenerate={handleRegenerate}
-                    handleFork={() => forkThreadFromMessage(msg.id)}
-                    hideToolCalls={hideToolCalls}
-                    toolResultByCallId={toolResultByCallId}
-                  />
-                );
-              })}
-
-              {isStreaming &&
-                (streamingContent ||
-                  streamingThinking ||
-                  streamingToolCalls.length > 0) && (
-                  <StreamingMessage
-                    content={streamingContent}
-                    toolCalls={streamingToolCalls}
-                    thinkingContent={streamingThinking}
-                    thinkingStartTime={thinkingStartTime}
-                  />
-                )}
-
-              {isStreaming &&
-                !streamingContent &&
-                !streamingThinking &&
-                streamingToolCalls.length === 0 && (
-                  <AssistantMessageLoading status={streamingBuiltinStatus} />
-                )}
             </div>
           </div>
+          <MobileMessageNavigation
+            key={currentConversationId}
+            anchors={messageAnchors}
+            activeMessageId={activeMessageId}
+            onJump={jumpToMessage}
+          />
         </div>
 
         {profileMissing && (
@@ -326,4 +380,3 @@ export function Thread() {
     </div>
   );
 }
-

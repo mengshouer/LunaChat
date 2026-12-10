@@ -9,8 +9,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint",
-    "lint:fix": "next lint --fix",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
     "test": "vitest run",
     "test:watch": "vitest",
     "format": "prettier --write .",
@@ -42,6 +42,7 @@
     "uuid": "^11.0.5"
   },
   "devDependencies": {
+    "@eslint/eslintrc": "^3.3.7",
     "@tailwindcss/postcss": "^4.0.13",
     "@types/node": "^22.13.5",
     "@types/react": "^19.0.8",
@@ -49,10 +50,12 @@
     "@types/react-syntax-highlighter": "^15.5.13",
     "@types/uuid": "^10.0.0",
     "eslint": "9.39.4",
-    "eslint-config-next": "^15.5.20",
+    "eslint-config-next": "^15.5.29",
     "fake-indexeddb": "^6.2.5",
+    "jsdom": "^26.1.0",
     "next": "^16.4.5",
     "postcss": "^8.5.3",
+    "prettier": "^3.10.2",
     "tailwindcss": "^4.0.13",
     "typescript": "~5.7.2",
     "vitest": "^4.1.12"
