@@ -7,7 +7,7 @@ import { NextRequest, NextResponse } from "next/server";
 //
 // Only reads a header, never the body — so streaming proxy responses and the
 // routes' own request.json() are unaffected.
-export function middleware(request: NextRequest) {
+export function proxy(request: NextRequest) {
   const token = process.env.API_ACCESS_TOKEN;
   if (!token) return NextResponse.next();
   if (request.headers.get("x-access-token") !== token) {
